@@ -2,11 +2,13 @@ import ContainerRuntimeClient
 import Foundation
 import Testing
 
-@Test func runtimeDialBehavioralProbe() async throws {
+@Test(.enabled(
+  if: ProcessInfo.processInfo.environment["KRUN_RUNTIME_DIAL_CONTAINER_ID"] != nil,
+  "Requires the live guest created by validate_runtime_dial.sh"
+))
+func runtimeDialBehavioralProbe() async throws {
   let environment = ProcessInfo.processInfo.environment
-  guard let id = environment["KRUN_RUNTIME_DIAL_CONTAINER_ID"] else {
-    return
-  }
+  let id = try #require(environment["KRUN_RUNTIME_DIAL_CONTAINER_ID"])
   let runtime = environment["KRUN_RUNTIME_DIAL_RUNTIME"] ?? "container-krun-runtime"
   let port = try #require(UInt32(environment["KRUN_RUNTIME_DIAL_PORT"] ?? ""))
   let unusedPort = try #require(UInt32(environment["KRUN_RUNTIME_DIAL_UNUSED_PORT"] ?? ""))

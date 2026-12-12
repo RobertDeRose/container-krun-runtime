@@ -1,6 +1,8 @@
 import Containerization
 
+/// Builds the boot arguments for Apple's kernel and init filesystem.
 public enum KrunKernelCommandLine {
+  /// Preserves caller defaults and directs the kernel to vminitd on the first disk.
   public static func make(kernel: Kernel) -> String {
     var args = kernel.commandLine.kernelArgs
     appendDefault(key: "oops", value: "panic", to: &args)

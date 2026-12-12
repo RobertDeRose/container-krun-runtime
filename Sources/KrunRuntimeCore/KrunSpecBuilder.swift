@@ -4,7 +4,16 @@ import ContainerizationError
 import ContainerizationOCI
 import ContainerizationOS
 
+/// Translates Apple Container settings into guest and OCI configuration.
 public enum KrunSpecBuilder {
+  /// Builds a process spec using the standard staging layout without socket relays.
+  ///
+  /// - Parameters:
+  ///   - container: Mounts, limits and namespace settings shared by the workload.
+  ///   - process: Command, credentials and environment for init or exec.
+  ///   - rootPath: Guest directory where the container root disk is mounted.
+  ///   - wrapWithInit: Runs the command under the guest's minimal init.
+  /// - Throws: An error for invalid mounts, inaccessible shares or unknown capabilities.
   public static func make(
     container: ContainerConfiguration,
     process: ProcessConfiguration,
@@ -15,7 +24,7 @@ public enum KrunSpecBuilder {
       container: container,
       process: process,
       rootPath: rootPath,
-      volumeAttachments: [],
+      volumeAttachments: try KrunVolumeLayout.attachments(for: container),
       virtioFSShares: try KrunVirtioFSLayout.shares(for: container),
       socketMounts: [],
       wrapWithInit: wrapWithInit
@@ -31,44 +40,10 @@ public enum KrunSpecBuilder {
     socketMounts: [ContainerizationOCI.Mount] = [],
     wrapWithInit: Bool = false
   ) throws -> Spec {
-    let safe = ["nosuid", "noexec", "nodev"]
-    var mounts: [ContainerizationOCI.Mount] = [
-      .init(type: "proc", source: "proc", destination: "/proc"),
-      .init(
-        type: "devtmpfs", source: "none", destination: "/dev", options: ["nosuid", "mode=755"]),
-      .init(
-        type: "devpts",
-        source: "devpts",
-        destination: "/dev/pts",
-        options: ["nosuid", "noexec", "newinstance", "gid=5", "mode=0620", "ptmxmode=0666"]
-      ),
-      .init(type: "sysfs", source: "sysfs", destination: "/sys", options: safe),
-      .init(type: "mqueue", source: "mqueue", destination: "/dev/mqueue", options: safe),
-      .init(
-        type: "tmpfs",
-        source: "tmpfs",
-        destination: "/dev/shm",
-        options: safe + ["mode=1777", "size=\(container.shmSize ?? 64 * 1024 * 1024)"]
-      ),
-      .init(type: "cgroup2", source: "none", destination: "/sys/fs/cgroup", options: safe),
-    ]
-    mounts.append(contentsOf: try KrunVolumeLayout.ociMounts(
-      for: container,
-      attachments: volumeAttachments
-    ))
-    mounts.append(contentsOf: KrunVirtioFSLayout.ociMounts(virtioFSShares))
-    mounts.append(contentsOf: socketMounts)
-    if wrapWithInit {
-      mounts.append(
-        .init(
-          type: "bind",
-          source: "/sbin/vminitd",
-          destination: "/.cz-init",
-          options: ["bind", "ro"]
-        )
-      )
-    }
-
+    let mounts = try KrunContainerPath.mounts(
+      for: container, volumeAttachments: volumeAttachments, virtioFSShares: virtioFSShares,
+      socketMounts: socketMounts, wrapWithInit: wrapWithInit
+    )
     let caps = try effectiveCapabilities(capAdd: container.capAdd, capDrop: container.capDrop)
     let user: ContainerizationOCI.User
     switch process.user {
@@ -139,10 +114,12 @@ public enum KrunSpecBuilder {
     )
   }
 
+  /// Returns the root disk's staging directory in the vminitd namespace.
   public static func guestRootPath(containerID: String) -> String {
     "/run/container/\(containerID)/rootfs"
   }
 
+  /// Applies the runtime's overcommit and map-count settings to guest sysctls.
   public static func guestSysctls(_ config: ContainerConfiguration) -> [String: String] {
     var result = config.sysctls
     result["vm.overcommit_memory"] = "1"
@@ -150,6 +127,7 @@ public enum KrunSpecBuilder {
     return result
   }
 
+  /// Uses the first network's short hostname, falling back to the container ID.
   public static func hostname(for config: ContainerConfiguration) -> String {
     let source = config.networks.first?.options.hostname ?? config.id
     return source.split(separator: ".", maxSplits: 1).first.map(String.init) ?? config.id

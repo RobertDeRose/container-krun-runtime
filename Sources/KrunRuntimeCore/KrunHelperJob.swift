@@ -1,5 +1,6 @@
 import ContainerizationError
 import Foundation
+import Logging
 
 #if canImport(Darwin)
   import Darwin
@@ -38,10 +39,7 @@ final class KrunHelperJob: @unchecked Sendable {
 
   var isRunning: Bool {
     let pid = processIdentifier
-    guard pid > 0 else {
-      // launchd has not reported a PID yet: the job is still starting, or exited.
-      return Self.runningPID(domain: domain, label: label) != nil
-    }
+    guard pid > 0 else { return false }
     // The native job runs as root; EPERM still means the process exists.
     return kill(pid, 0) == 0 || errno == EPERM
   }
@@ -92,13 +90,19 @@ final class KrunHelperJob: @unchecked Sendable {
     return KrunHelperJob(label: label, domain: domain)
   }
 
-  /// Remove the job; launchd sends SIGTERM and, after ExitTimeOut, SIGKILL.
-  func stop() {
-    _ = Self.launchctl(["bootout", "\(domain)/\(label)"])
+  /// Removes the job and waits through launchd's five-second exit grace period.
+  func stop(log: Logger) {
+    _ = processIdentifier // Cache the PID while launchd still knows the job.
+    let result = Self.launchctl(["bootout", "\(domain)/\(label)"])
+    if result.status != 0 {
+      log.error("launchctl bootout \(label) failed (\(result.status)): \(result.output)")
+    }
     // bootout returns before the process is reaped, typically by about 10 ms.
-    for _ in 0..<1200 where isRunning {
+    for _ in 0..<1200 {
+      if !isRunning { return }
       Thread.sleep(forTimeInterval: 0.005)
     }
+    if isRunning { log.error("VMM helper \(label) still running after bootout") }
   }
 
   private static func runningPID(domain: String, label: String) -> pid_t? {

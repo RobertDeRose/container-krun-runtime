@@ -1,6 +1,5 @@
 import ContainerResource
 import ContainerizationError
-import ContainerizationOCI
 import KrunVMMProtocol
 
 struct KrunVolumeAttachment: Sendable, Equatable {
@@ -82,51 +81,6 @@ enum KrunVolumeLayout {
     }
 
     return attachments
-  }
-
-  static func ociMounts(
-    for config: ContainerConfiguration,
-    attachments: [KrunVolumeAttachment]
-  ) throws -> [ContainerizationOCI.Mount] {
-    let byName = Dictionary(uniqueKeysWithValues: attachments.map { ($0.name, $0) })
-    var mounts: [ContainerizationOCI.Mount] = []
-    mounts.reserveCapacity(config.mounts.count)
-
-    for filesystem in config.mounts {
-      switch filesystem.type {
-      case .tmpfs:
-        mounts.append(
-          .init(
-            type: "tmpfs",
-            source: "tmpfs",
-            destination: filesystem.destination,
-            options: filesystem.options
-          )
-        )
-      case .volume(let name, _, _, _):
-        guard let attachment = byName[name] else {
-          throw ContainerizationError(
-            .internalError,
-            message: "missing prepared volume attachment for \(name)"
-          )
-        }
-        mounts.append(
-          .init(
-            type: "none",
-            source: attachment.stagingPath,
-            destination: filesystem.destination,
-            options: ["bind"] + filesystem.options
-          )
-        )
-      case .virtiofs:
-        // Host shares are prepared independently by KrunVirtioFSLayout.
-        continue
-      case .block:
-        throw KrunFeatureGate.unsupported("direct block-device mounts")
-      }
-    }
-
-    return mounts
   }
 
   private static func stagingPath(containerID: String, index: Int) -> String {

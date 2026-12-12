@@ -7,9 +7,13 @@ import Foundation
   import Darwin
 #endif
 
+/// Allocates exclusive leases from one VM's predeclared vsock mappings.
 public actor KrunPortPool {
+  /// A guest port and its host socket, valid until returned to the issuing pool.
   public struct Lease: Sendable, Hashable {
+    /// The guest-facing vsock port.
     public let port: UInt32
+    /// The Unix socket path the host must listen on.
     public let path: String
   }
 
@@ -17,6 +21,12 @@ public actor KrunPortPool {
   private let rotateReleased: Bool
   private var available: [Lease]
 
+  /// Creates a pool from the VM's fixed socket layout.
+  ///
+  /// - Parameters:
+  ///   - entries: Distinct mappings reserved for this pool.
+  ///   - name: Stream category used in exhaustion diagnostics.
+  ///   - rotateReleased: Queues returned ports last to let old connections expire.
   public init(
     entries: [KrunSocketLayout.IOEntry],
     name: String = "I/O",
@@ -27,8 +37,11 @@ public actor KrunPortPool {
     self.available = entries.map { Lease(port: $0.port, path: $0.path) }
   }
 
+  /// Reserves all requested mappings atomically.
+  ///
+  /// - Throws: An error for a negative count or insufficient free mappings.
   public func take(_ count: Int) throws -> [Lease] {
-    guard count <= available.count else {
+    guard count >= 0, count <= available.count else {
       throw ContainerizationError(
         .internalError,
         message:
@@ -40,6 +53,7 @@ public actor KrunPortPool {
     return leases
   }
 
+  /// Returns leases to this pool after their listeners and socket paths are removed.
   public func put(_ leases: [Lease]) {
     available.append(contentsOf: leases)
     if !rotateReleased {
@@ -74,11 +88,17 @@ actor KrunProcessLog {
   }
 }
 
+/// Owns one process's host streams, guest connections and stdio leases.
 public final class KrunProcessIO: @unchecked Sendable {
+  /// The guest stdin mapping, absent for a closed input stream.
   public let stdinPort: UInt32?
+  /// The output mapping, also used for merged terminal output.
   public let stdoutPort: UInt32?
+  /// The separate error mapping, absent for terminals.
   public let stderrPort: UInt32?
 
+  private let closeLock = NSLock()
+  private var closing: Task<Void, Never>?
   private let pool: KrunPortPool
   private let leases: [KrunPortPool.Lease]
   private let hostHandles: [FileHandle?]
@@ -109,6 +129,14 @@ public final class KrunProcessIO: @unchecked Sendable {
     self.stderrPort = ports[2]
   }
 
+  /// Opens host listeners before the guest process is created.
+  ///
+  /// - Parameters:
+  ///   - inputHandles: Stdin, stdout and stderr in order. Nil entries omit streams.
+  ///   - terminal: Merges stderr into stdout and forbids a separate stderr handle.
+  ///   - pool: The VM's stdio mappings.
+  /// - Returns: A session the caller must close even if process creation fails.
+  /// - Throws: An error for invalid streams, exhausted mappings or listener failure.
   public static func prepare(
     hostHandles inputHandles: [FileHandle?],
     terminal: Bool,
@@ -133,6 +161,7 @@ public final class KrunProcessIO: @unchecked Sendable {
       hostHandles[i] = inputHandles[i]
     }
     if terminal, hostHandles[2] != nil {
+      await processLog?.close()
       throw ContainerizationError(
         .invalidArgument, message: "stderr cannot be separate when terminal=true")
     }
@@ -162,14 +191,14 @@ public final class KrunProcessIO: @unchecked Sendable {
           continue
         }
         let lease = leases[leaseIndex]
-        leaseIndex += 1
-        ports[index] = lease.port
         let socket = try Socket(
           type: UnixType(path: lease.path, perms: 0o600, unlinkExisting: true),
           closeOnDeinit: true
         )
-        try socket.listen()
+        leaseIndex += 1
+        ports[index] = lease.port
         listeners[index] = socket
+        try socket.listen()
         let stream = try socket.acceptStream()
         accepts.append(
           Task {
@@ -197,6 +226,9 @@ public final class KrunProcessIO: @unchecked Sendable {
         try? listener.close()
       }
       await processLog?.close()
+      for lease in leases.prefix(leaseIndex) {
+        try? FileManager.default.removeItem(atPath: lease.path)
+      }
       await pool.put(leases)
       throw error
     }
@@ -212,6 +244,9 @@ public final class KrunProcessIO: @unchecked Sendable {
     )
   }
 
+  /// Accepts the guest endpoints before process start.
+  ///
+  /// - Throws: An error if any expected connection fails.
   public func waitForGuestConnections() async throws {
     for index in 0..<3 {
       guestHandles[index] = try await accepts[index].value
@@ -219,6 +254,12 @@ public final class KrunProcessIO: @unchecked Sendable {
     }
   }
 
+  /// Starts copying connected streams and forwards stdin EOF to the guest.
+  ///
+  /// - Parameters:
+  ///   - agent: The process-specific vminitd connection.
+  ///   - id: The guest process identifier.
+  ///   - containerID: The owning container identifier.
   public func startRelays(agent: Vminitd, id: String, containerID: String) {
     if let host = hostHandles[0], let guest = guestHandles[0] {
       inputTask = Task {
@@ -261,6 +302,7 @@ public final class KrunProcessIO: @unchecked Sendable {
     }
   }
 
+  /// Allows three seconds for output to drain before cancelling lingering relays.
   public func waitForOutput() async {
     await Self.waitForOutputTasks(outputTasks, timeout: .seconds(3))
     inputTask?.cancel()
@@ -294,7 +336,18 @@ public final class KrunProcessIO: @unchecked Sendable {
     }
   }
 
+  /// Joins any ongoing close and returns each lease after unlinking its socket.
   public func close() async {
+    let task = closeLock.withLock {
+      if let closing { return closing }
+      let task = Task { await releaseResources() }
+      closing = task
+      return task
+    }
+    await task.value
+  }
+
+  private func releaseResources() async {
     inputTask?.cancel()
     for task in outputTasks {
       task.cancel()

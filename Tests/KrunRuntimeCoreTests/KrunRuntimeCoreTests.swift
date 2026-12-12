@@ -1,4 +1,9 @@
 import ContainerResource
+import Containerization
+import ContainerizationError
+import ContainerRuntimeClient
+import ContainerXPC
+import Logging
 import Darwin
 import ContainerizationOCI
 import Foundation
@@ -13,7 +18,7 @@ import Testing
   let guestToHostEntries = layout.ioEntries + layout.copyEntries
 
   #expect(layout.controlPath.utf8.count < 100)
-  // Three stdio streams for each of the 32 process slots guaranteed by v0.1.
+  // Three stdio streams for each of the 32 process slots.
   #expect(layout.ioEntries.count == 96)
   #expect(!layout.copyEntries.isEmpty)
   #expect(Set(guestToHostEntries.map(\.port)).count == guestToHostEntries.count)
@@ -213,7 +218,7 @@ import Testing
   try KrunFeatureGate.validate(container)
 }
 
-@Test func containerPathUsesRootfsAsVminitdRoot() {
+@Test func containerPathUsesRootfsAsVminitdRoot() throws {
   let image = ImageDescription(
     reference: "example.invalid/test:latest",
     descriptor: Descriptor(
@@ -225,7 +230,7 @@ import Testing
   let process = ProcessConfiguration(executable: "/bin/true", arguments: [], environment: [])
   let container = ContainerConfiguration(id: "path-test", image: image, process: process)
 
-  let resolved = KrunContainerPath.resolve(
+  let resolved = try KrunContainerPath.resolve(
     config: container,
     rootPath: "/run/container/path-test/rootfs",
     volumeAttachments: [],
@@ -238,7 +243,7 @@ import Testing
   #expect(!resolved.readOnly)
 }
 
-@Test func containerPathUsesVolumeStagingRoot() {
+@Test func containerPathUsesVolumeStagingRoot() throws {
   let image = ImageDescription(
     reference: "example.invalid/test:latest",
     descriptor: Descriptor(
@@ -269,7 +274,7 @@ import Testing
     readOnly: true
   )
 
-  let resolved = KrunContainerPath.resolve(
+  let resolved = try KrunContainerPath.resolve(
     config: container,
     rootPath: "/run/container/volume-path-test/rootfs",
     volumeAttachments: [attachment],
@@ -280,18 +285,6 @@ import Testing
   #expect(resolved.path == "/subdir/file.txt")
   #expect(resolved.url.path == "/run/container/volume-path-test/volumes/0/subdir/file.txt")
   #expect(resolved.readOnly)
-}
-
-@Test func containerPathAppendsWithinResolvedRoot() {
-  let resolved = KrunResolvedContainerPath(
-    root: "/run/container/example/rootfs",
-    path: "/tmp",
-    readOnly: false
-  ).appendingPathComponent("payload.txt")
-
-  #expect(resolved.root == "/run/container/example/rootfs")
-  #expect(resolved.path == "/tmp/payload.txt")
-  #expect(resolved.url.path == "/run/container/example/rootfs/tmp/payload.txt")
 }
 
 @Test func copyBytesHonorsKnownPayloadLength() throws {
@@ -487,4 +480,242 @@ import Testing
   ]
 
   #expect(KrunCleanPolicy.targets(for: container) == ["/data"])
+}
+
+private enum FixtureError: Error { case failure }
+
+@Test func failedHelperLaunchRemovesListenerAndPrivateDirectory() throws {
+  let layout = KrunSocketLayout(id: "rollback")
+  #expect(throws: FixtureError.self) {
+    try layout.launchHelper {
+      #expect(FileManager.default.fileExists(atPath: layout.helperControlPath))
+      throw FixtureError.failure
+    }
+  }
+  #expect(!FileManager.default.fileExists(atPath: layout.directory.path))
+}
+
+private actor MountRecorder: KrunGuestMountAgent {
+  var acquired: [String] = []
+  var released: [String] = []
+  let failAt: Int
+
+  init(failAt: Int) { self.failAt = failAt }
+  func mkdir(path: String, all: Bool, perms: UInt32) {}
+  func sync() {}
+  func mount(_ mount: ContainerizationOCI.Mount) throws {
+    try acquire(mount.destination)
+  }
+  func umount(path: String, flags: Int32) { released.append(path) }
+  func relaySocket(port: UInt32, configuration: UnixSocketConfiguration) throws {
+    try acquire(configuration.id)
+  }
+  func stopSocketRelay(configuration: UnixSocketConfiguration) { released.append(configuration.id) }
+  private func acquire(_ path: String) throws {
+    if acquired.count == failAt { throw FixtureError.failure }
+    acquired.append(path)
+  }
+}
+
+@Test(arguments: 0...5)
+func guestTeardownReversesOnlySuccessfulAcquisitions(failAt: Int) async throws {
+  let agent = MountRecorder(failAt: failAt)
+  var guest = KrunGuestResources()
+  let relays = (0..<2).map { index in
+    let port = UInt32(index + 100)
+    let path = "/tmp/socket-\(index)"
+    return KrunUnixSocketRelay(
+      port: port, mapping: .init(port: port, path: path, listen: true),
+      configuration: .init(source: URL(filePath: path), destination: URL(filePath: path), direction: .outOf),
+      ociMount: nil, ownedHostPath: nil, hostPermissions: nil
+    )
+  }
+  do {
+    for path in ["/root", "/volume", "/share"] {
+      try await guest.mount(agent, .init(destination: path))
+    }
+    try await guest.startRelays(relays, agent: agent)
+  } catch FixtureError.failure {}
+  await guest.teardown(agent: agent)
+  let acquired = await agent.acquired
+  let released = await agent.released
+  #expect(acquired.count == failAt)
+  #expect(released == Array(acquired.reversed()))
+}
+
+private func withBootedService(_ body: (KrunRuntimeService) async throws -> Void) async throws {
+  nonisolated(unsafe) let connection = xpc_connection_create(nil, nil)
+  xpc_connection_set_event_handler(connection) { _ in }
+  xpc_connection_resume(connection)
+  defer { xpc_connection_cancel(connection) }
+  let service = KrunRuntimeService(
+    root: FileManager.default.temporaryDirectory, connection: connection, helperPath: "",
+    log: Logger(label: "lifecycle-test")
+  )
+  let image = ImageDescription(
+    reference: "example.invalid/test:latest",
+    descriptor: Descriptor(mediaType: "test", digest: "sha256:" + String(repeating: "a", count: 64), size: 0)
+  )
+  let process = ProcessConfiguration(executable: "/bin/true", arguments: [], environment: [])
+  await service.registerContainer(.init(id: "init", image: image, process: process), stdio: [])
+  try await body(service)
+}
+
+@Test func invalidStopDoesNotStrandService() async throws {
+  try await withBootedService { service in
+    let message = XPCMessage(route: RuntimeRoutes.stop.rawValue)
+    await #expect(throws: (any Error).self) { try await service.handleStop(message) }
+    var options = ContainerStopOptions.default
+    options.signal = "invalid-signal"
+    message.set(key: RuntimeKeys.stopOptions.rawValue, value: try JSONEncoder().encode(options))
+    await #expect(throws: (any Error).self) { try await service.handleStop(message) }
+    #expect(await service.state == .booted)
+    message.set(key: RuntimeKeys.stopOptions.rawValue, value: try JSONEncoder().encode(ContainerStopOptions.default))
+    try await service.handleStop(message)
+    #expect(await service.state == .stopped)
+  }
+}
+
+@Test func overlappingStopsAndInitWaitShareTeardown() async throws {
+  try await withBootedService { service in
+    let gate = AsyncStream<Void>.makeStream()
+    let first = await service.beginStop {
+      for await _ in gate.stream {}
+    }
+    await service.recordExit("init", result: .success(.init(exitCode: 42)))
+    let duplicate = await service.beginStop { Issue.record("second cleanup") }
+    #expect(first == duplicate)
+    let waiter = Task {
+      let status = try await service.waitForProcess("init")
+      #expect(await service.state == .stopped)
+      return status.exitCode
+    }
+    try await Task.sleep(for: .milliseconds(30))
+    #expect(await service.state == .stopping)
+    gate.continuation.finish()
+    try await duplicate.value
+    #expect(try await waiter.value == 42)
+    #expect(try await service.waitForProcess("init").exitCode == 42)
+  }
+}
+
+@Test func failedStopAndWaitPreserveErrorsAndReleaseWaiters() async throws {
+  try await withBootedService { service in
+    let stop = await service.beginStop {
+      await service.recordExit("init", result: .failure(FixtureError.failure))
+      throw FixtureError.failure
+    }
+    await #expect(throws: FixtureError.self) { try await stop.value }
+    await #expect(throws: FixtureError.self) { try await service.waitForProcess("init") }
+    #expect(await service.state == .stopped)
+  }
+}
+
+private actor ProcessAgent: KrunProcessAgent {
+  enum Behavior { case running, rejectSignal, failedWait, timeout, exit }
+  private var behavior: Behavior
+  private(set) var signals: [Int32] = []
+  private(set) var closes = 0
+  private(set) var deletes = 0
+  private let exit = AsyncStream<Void>.makeStream()
+  private let onKill: (@Sendable () async -> Void)?
+
+  init(_ behavior: Behavior, onKill: (@Sendable () async -> Void)? = nil) {
+    self.behavior = behavior
+    self.onKill = onKill
+  }
+
+  func finish() { exit.continuation.finish() }
+
+  func signalProcess(id: String, containerID: String?, signal: Int32) async throws {
+    signals.append(signal)
+    if behavior == .rejectSignal { throw FixtureError.failure }
+    if signal == SIGKILL {
+      behavior = .exit
+      await onKill?()
+    }
+  }
+
+  func waitProcess(id: String, containerID: String?, timeoutInSeconds: Int64?) async throws -> Containerization.ExitStatus {
+    switch behavior {
+    case .running:
+      for await _ in exit.stream {}
+      try Task.checkCancellation()
+    case .rejectSignal, .timeout:
+      throw ContainerizationError(.timeout, message: "still running")
+    case .failedWait:
+      throw FixtureError.failure
+    case .exit:
+      break
+    }
+    return .init(exitCode: 42)
+  }
+
+  func resizeProcess(id: String, containerID: String?, columns: UInt32, rows: UInt32) {}
+  func deleteProcess(id: String, containerID: String?) { deletes += 1 }
+  func close() { closes += 1 }
+}
+
+@Test func failedSignalAllowsRetryWithEscalation() async throws {
+  try await withBootedService { service in
+    let process = ProcessAgent(.running)
+    let io = try await KrunProcessIO.prepare(hostHandles: [], terminal: false, pool: .init(entries: []))
+    await service.monitorProcess(id: "init", containerID: "init", agent: process, io: io)
+    let request = try KrunStopRequest(options: .default, defaultSignal: nil)
+    let rejected = await service.beginStop {
+      try await service.stopGuest(request, id: "init", agent: ProcessAgent(.rejectSignal))
+    }
+    await #expect(throws: FixtureError.self) { try await rejected.value }
+    #expect(await service.state == .running)
+    let controller = ProcessAgent(.timeout) { await process.finish() }
+    let retry = await service.beginStop {
+      try await service.stopGuest(request, id: "init", agent: controller)
+    }
+    try await retry.value
+    #expect(await controller.signals == [SIGTERM, SIGKILL])
+    #expect(await service.state == .stopped)
+    #expect(try await service.waitForProcess("init").exitCode == 42)
+    #expect(await process.closes == 1)
+  }
+}
+
+@Test func unreachableGuestCancelsWaitAndFinishesTeardown() async throws {
+  try await withBootedService { service in
+    let process = ProcessAgent(.running)
+    let io = try await KrunProcessIO.prepare(hostHandles: [], terminal: false, pool: .init(entries: []))
+    await service.monitorProcess(id: "init", containerID: "init", agent: process, io: io)
+    let request = try KrunStopRequest(options: .default, defaultSignal: nil)
+    let stop = await service.beginStop {
+      try await service.stopGuest(request, id: "init", agent: ProcessAgent(.failedWait))
+    }
+    await #expect(throws: FixtureError.self) { try await stop.value }
+    #expect(await service.state == .stopped)
+    #expect(await process.closes == 1)
+    await #expect(throws: CancellationError.self) { try await service.waitForProcess("init") }
+  }
+}
+
+@Test func shortExecsReleaseLeasesAndCacheFailures() async throws {
+  try await withBootedService { service in
+    let entry = KrunSocketLayout.IOEntry(port: 123, path: "/tmp/ckr-\(UUID().uuidString)")
+    let pool = KrunPortPool(entries: [entry])
+    for n in 0..<32 {
+      let id = "exec-\(n)"
+      let failed = n.isMultiple(of: 2)
+      let agent = ProcessAgent(failed ? .failedWait : .exit)
+      let io = try await KrunProcessIO.prepare(hostHandles: [FileHandle.nullDevice], terminal: false, pool: pool)
+      await service.monitorProcess(id: id, containerID: "init", agent: agent, io: io)
+      for _ in 0..<2 {
+        if failed {
+          await #expect(throws: FixtureError.self) { try await service.waitForProcess(id) }
+        } else {
+          #expect(try await service.waitForProcess(id).exitCode == 42)
+        }
+      }
+      #expect(await agent.deletes == 1)
+      #expect(await agent.closes == 1)
+      await #expect(throws: (any Error).self) { try await pool.take(2) }
+    }
+    #expect(try await pool.take(1).map(\.port) == [123])
+  }
 }

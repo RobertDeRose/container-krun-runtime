@@ -1,13 +1,15 @@
 import Foundation
 
+/// Describes a network configuration rejected before native setup.
 public struct KrunNativeVMNetError: Error, CustomStringConvertible {
+  /// The field constraint that failed validation.
   public let description: String
 }
 
 extension KrunNetworkConfig {
-  /// Check the bounded ABI inputs before privileged libkrun setup. libkrun also
-  /// validates the IPv4 subnet and accepts only the bounded software-TX
-  /// feature set, never a partial feature combination.
+  /// Checks the MAC, subnet inputs and complete bidirectional offload mask.
+  ///
+  /// - Throws: A native vmnet error for invalid fields or partial feature sets.
   public func validateNativeVMNet() throws {
     guard macAddress.count == 6, macAddress != [UInt8](repeating: 0, count: 6),
       macAddress[0] & 1 == 0

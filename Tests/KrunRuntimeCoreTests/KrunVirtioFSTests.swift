@@ -94,7 +94,7 @@ private func virtioFSTestContainer(id: String) -> ContainerConfiguration {
   ]
   let shares = try KrunVirtioFSLayout.shares(for: container)
 
-  let resolved = KrunContainerPath.resolve(
+  let resolved = try KrunContainerPath.resolve(
     config: container,
     rootPath: "/run/container/virtiofs-path/rootfs",
     volumeAttachments: [],
@@ -118,5 +118,45 @@ private func virtioFSTestContainer(id: String) -> ContainerConfiguration {
 
   #expect(throws: (any Error).self) {
     _ = try KrunVirtioFSLayout.shares(for: container)
+  }
+}
+@Test(arguments: [false, true], [false, true])
+func nestedMountsUseTheSameRootsForSpecAndCopy(childFirst: Bool, volumeParent: Bool) throws {
+  var config = virtioFSTestContainer(id: "nested")
+  config.readOnly = true
+  let share = Filesystem.virtiofs(
+    source: FileManager.default.temporaryDirectory.path,
+    destination: volumeParent ? "/work/./cache" : "/work", options: volumeParent ? [] : ["ro"]
+  )
+  let volume = Filesystem.volume(
+    name: "cache", format: "ext4", source: "/tmp/cache.img",
+    destination: volumeParent ? "/work" : "/work/./cache", options: volumeParent ? ["ro"] : []
+  )
+  config.mounts = childFirst == volumeParent ? [share, volume] : [volume, share]
+  let spec = try KrunSpecBuilder.make(container: config, process: config.initProcess, rootPath: "/root")
+  let mounts = spec.mounts.filter { $0.destination.hasPrefix("/work") }
+  #expect(mounts.map(\.destination) == ["/work", "/work/cache"])
+  func resolve(_ path: String) throws -> KrunResolvedContainerPath {
+    try KrunContainerPath.resolve(
+      config: config, rootPath: "/root", volumeAttachments: KrunVolumeLayout.attachments(for: config),
+      virtioFSShares: KrunVirtioFSLayout.shares(for: config), path: URL(filePath: path)
+    )
+  }
+  #expect(try resolve("/unmounted").readOnly)
+  #expect(try resolve("/work/cache-other").readOnly)
+  let target = try KrunCopyOperations.copyInDestination(
+    source: URL(filePath: "/host/cache"), destination: URL(filePath: "/work"),
+    sourceIsDirectory: true, destinationIsDirectory: true
+  )
+  let resolved = try resolve(target.path)
+  #expect(resolved.root == mounts.last?.source)
+  #expect(resolved.path == "/")
+  #expect(!resolved.readOnly)
+  #expect(try resolve("/work/cache/key").path == "/key")
+  config.mounts.append(.tmpfs(destination: "/work/cache/hidden", options: []))
+  #expect(throws: (any Error).self) { try resolve("/work/cache/hidden/key") }
+  config.mounts.append(.tmpfs(destination: "/work/../work/cache", options: []))
+  #expect(throws: (any Error).self) {
+    try KrunSpecBuilder.make(container: config, process: config.initProcess, rootPath: "/root")
   }
 }

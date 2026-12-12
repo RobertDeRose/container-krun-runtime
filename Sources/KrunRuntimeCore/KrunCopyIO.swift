@@ -8,11 +8,7 @@ import Foundation
   import Darwin
 #endif
 
-/// One predeclared guest-to-host vsock mapping used for a copy operation.
-///
-/// libkrun cannot add vsock mappings after the VM starts, so copy traffic leases
-/// a mapping that was configured before boot. The listener itself is created only
-/// while a copy is active.
+/// Coordinates the guest copy RPC and the host file or archive stream.
 enum KrunCopyOperations {
   static func copyIn(
     controller: KrunVMController,
@@ -29,23 +25,18 @@ enum KrunCopyOperations {
     let isArchive = sourceIsDirectory.boolValue
 
     let agent = controller.agent
-    let resolvedDestination = KrunContainerPath.resolve(
-      controller: controller,
-      path: destination
-    )
-    if resolvedDestination.readOnly {
-      throw ContainerizationError(
-        .invalidArgument,
-        message: "copyIn: destination is on a read-only mount: \(destination.path)"
-      )
-    }
-    let guestPath = try await resolveCopyInGuestPath(
-      source: source,
-      destination: destination,
-      sourceIsDirectory: isArchive,
-      guestDestination: resolvedDestination,
+    let target = try await copyInDestination(
+      source: source, destination: destination, sourceIsDirectory: isArchive,
+      guestDestination: KrunContainerPath.resolve(controller: controller, path: destination),
       agent: agent
     )
+    // Appending the basename can cross into a different mount.
+    let guestPath = try KrunContainerPath.resolve(controller: controller, path: target)
+    if guestPath.readOnly {
+      throw ContainerizationError(
+        .invalidArgument, message: "copyIn: destination is read-only: \(target.path)"
+      )
+    }
     let channel = try await KrunCopyChannel.prepare(pool: pool)
     try await run(channel: channel) { group in
       group.addTask {
@@ -84,7 +75,7 @@ enum KrunCopyOperations {
       )
     }
 
-    let guestPath = KrunContainerPath.resolve(controller: controller, path: source)
+    let guestPath = try KrunContainerPath.resolve(controller: controller, path: source)
     let agent = controller.agent
 
     // libkrun forwards all guest-to-host streams on one muxer thread. Learn the
@@ -177,13 +168,13 @@ enum KrunCopyOperations {
     await channel.close()
   }
 
-  private static func resolveCopyInGuestPath(
+  private static func copyInDestination(
     source: URL,
     destination: URL,
     sourceIsDirectory: Bool,
     guestDestination: KrunResolvedContainerPath,
     agent: Vminitd
-  ) async throws -> KrunResolvedContainerPath {
+  ) async throws -> URL {
     let stat: ContainerizationOS.Stat?
     do {
       stat = try await agent.stat(root: guestDestination.root, path: guestDestination.path)
@@ -191,17 +182,25 @@ enum KrunCopyOperations {
       stat = nil
     }
 
-    guard let stat else {
+    return try copyInDestination(
+      source: source, destination: destination, sourceIsDirectory: sourceIsDirectory,
+      destinationIsDirectory: stat.map { ($0.mode & UInt32(S_IFMT)) == UInt32(S_IFDIR) }
+    )
+  }
+
+  static func copyInDestination(
+    source: URL, destination: URL, sourceIsDirectory: Bool, destinationIsDirectory: Bool?
+  ) throws -> URL {
+    guard let destinationIsDirectory else {
       if destination.hasDirectoryPath && !sourceIsDirectory {
         throw ContainerizationError(
           .invalidArgument,
           message: "destination directory does not exist: \(destination.path)"
         )
       }
-      return guestDestination
+      return destination
     }
 
-    let destinationIsDirectory = (stat.mode & UInt32(S_IFMT)) == UInt32(S_IFDIR)
     guard destinationIsDirectory else {
       if sourceIsDirectory {
         throw ContainerizationError(
@@ -209,13 +208,18 @@ enum KrunCopyOperations {
           message: "cannot copy directory over existing file: \(destination.path)"
         )
       }
-      return guestDestination
+      return destination
     }
 
-    return guestDestination.appendingPathComponent(source.lastPathComponent)
+    return destination.appendingPathComponent(source.lastPathComponent)
   }
 }
 
+/// One predeclared guest-to-host vsock mapping used for a copy operation.
+///
+/// libkrun cannot add vsock mappings after the VM starts, so copy traffic leases
+/// a mapping that was configured before boot. The listener itself is created only
+/// while a copy is active.
 actor KrunCopyChannel {
   nonisolated let port: UInt32
 
