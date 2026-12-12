@@ -73,46 +73,22 @@ TIMESTAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 RUN_NAME="vmnet-direct-$TIMESTAMP-$$"
 CALLER_UID="$(id -u)"
 CALLER_GID="$(id -g)"
-OUT="$RESULT_ROOT/$RUN_NAME"
+RESULT_DIR="$RESULT_ROOT/$RUN_NAME"
 ARCHIVE="$RESULT_ROOT/container-krun-runtime-$RUN_NAME.tar.gz"
-PROBE="$OUT/vmnet-direct-probe"
-mkdir -p "$OUT"
+PROBE="$RESULT_DIR/vmnet-direct-probe"
+mkdir -p "$RESULT_DIR"
 
-PASSES=0
-FAILURES=0
-
-pass() {
-  PASSES=$((PASSES + 1))
-  printf 'PASS: %s\n' "$*" | tee -a "$OUT/results.txt"
-}
-
-fail() {
-  FAILURES=$((FAILURES + 1))
-  printf 'FAIL: %s\n' "$*" | tee -a "$OUT/results.txt" >&2
-}
+# shellcheck source=scripts/validation_common.sh
+source "$(dirname "${BASH_SOURCE[0]}")/validation_common.sh"
 
 info() {
-  printf 'INFO: %s\n' "$*" | tee -a "$OUT/results.txt"
-}
-
-capture() {
-  local name="$1"
-  shift
-  {
-    printf '$'
-    printf ' %q' "$@"
-    printf '\n'
-    "$@"
-    local rc=$?
-    printf '\nexit_status=%d\n' "$rc"
-    return "$rc"
-  } >"$OUT/$name.txt" 2>&1
+  printf 'INFO: %s\n' "$*" | tee -a "$RESULT_DIR/results.txt"
 }
 
 compile_probe() {
   local sdk_path
   sdk_path="$(xcrun --sdk macosx --show-sdk-path)" || return 1
-  capture compile \
+  run_capture compile \
     xcrun --sdk macosx clang \
       -std=c11 \
       -Wall -Wextra -Werror \
@@ -129,15 +105,15 @@ compile_probe() {
 record_probe() {
   local scope="$1"
   local mode="$2"
-  local logfile="$OUT/${scope}-${mode}.txt"
+  local logfile="$RESULT_DIR/${scope}-${mode}.txt"
   local rc
 
   if [[ "$scope" == "root" ]]; then
-    capture "${scope}-${mode}" sudo "$PROBE" --mode "$mode" \
+    run_capture "${scope}-${mode}" sudo "$PROBE" --mode "$mode" \
       --drop-uid "$CALLER_UID" --drop-gid "$CALLER_GID"
     rc=$?
   else
-    capture "${scope}-${mode}" "$PROBE" --mode "$mode"
+    run_capture "${scope}-${mode}" "$PROBE" --mode "$mode"
     rc=$?
   fi
 
@@ -219,7 +195,7 @@ record_probe() {
   echo "sdk=$(xcrun --sdk macosx --show-sdk-version 2>/dev/null || true)"
   echo "sdk_path=$(xcrun --sdk macosx --show-sdk-path 2>/dev/null || true)"
   echo "clang=$(xcrun --sdk macosx --find clang 2>/dev/null || true)"
-} >"$OUT/run.env"
+} >"$RESULT_DIR/run.env"
 
 if ! compile_probe; then
   fail "compile vmnet direct probe"
@@ -234,16 +210,16 @@ else
 fi
 
 if [[ -x "$PROBE" ]]; then
-  if capture sign codesign --force --sign - \
+  if run_capture sign codesign --force --sign - \
     --entitlements "$REPO_ROOT/signing/hypervisor.entitlements" "$PROBE"; then
     pass "sign probe with KrunVMMHelper entitlement set"
   else
     fail "sign probe with KrunVMMHelper entitlement set"
   fi
 
-  codesign -d --entitlements :- "$PROBE" >"$OUT/probe-entitlements.txt" 2>&1 || true
-  if grep -q 'com.apple.security.hypervisor' "$OUT/probe-entitlements.txt" \
-    && ! grep -q 'com.apple.vm.networking' "$OUT/probe-entitlements.txt"; then
+  codesign -d --entitlements :- "$PROBE" >"$RESULT_DIR/probe-entitlements.txt" 2>&1 || true
+  if grep -q 'com.apple.security.hypervisor' "$RESULT_DIR/probe-entitlements.txt" \
+    && ! grep -q 'com.apple.vm.networking' "$RESULT_DIR/probe-entitlements.txt"; then
     pass "probe has hypervisor entitlement and no vm networking entitlement"
   else
     fail "probe entitlement contract"
@@ -277,11 +253,11 @@ fi
     echo "conclusion=normal-user result only; root feasibility is untested"
   fi
   echo "git_head=$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || true)"
-} >"$OUT/SUMMARY.txt"
+} >"$RESULT_DIR/SUMMARY.txt"
 
 mkdir -p "$RESULT_ROOT"
 tar -czf "$ARCHIVE" -C "$RESULT_ROOT" "$RUN_NAME"
-printf 'archive=%s\n' "$ARCHIVE" | tee -a "$OUT/results.txt"
+printf 'archive=%s\n' "$ARCHIVE" | tee -a "$RESULT_DIR/results.txt"
 
 if [[ "$FAILURES" -ne 0 ]]; then
   exit 1

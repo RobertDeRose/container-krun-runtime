@@ -3,10 +3,12 @@
 # pins. An existing checkout is left alone unless it is clean and elsewhere.
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+# shellcheck source=scripts/libkrun_config.sh
+source "$root/scripts/libkrun_config.sh"
 source_dir="$root/.build-deps/libkrun"
 repository="${LIBKRUN_REPOSITORY:-https://github.com/RobertDeRose/libkrun.git}"
-commit="$(sed -n 's/^LIBKRUN_BASE_COMMIT = "\([0-9a-f]\{40\}\)"$/\1/p' "$root/mise.toml")"
-[[ -n "$commit" ]] || { echo "LIBKRUN_BASE_COMMIT is missing from mise.toml" >&2; exit 1; }
+commit="$(libkrun_setting BASE_COMMIT)"
+[[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { echo "Invalid LIBKRUN_BASE_COMMIT" >&2; exit 1; }
 
 if [[ ! -d "$source_dir/.git" ]]; then
   mkdir -p "$source_dir"

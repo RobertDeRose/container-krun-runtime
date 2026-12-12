@@ -41,38 +41,13 @@ PREFIX="krun-logs-clean-${STAMP}-$$"
 LOG_ID="$PREFIX-log"
 CLEAN_ID="$PREFIX-clean"
 VOLUME="$PREFIX-volume"
-OUT="$RESULT_ROOT/logs-clean-${STAMP}-$$"
+RESULT_DIR="$RESULT_ROOT/logs-clean-${STAMP}-$$"
 ARCHIVE="$RESULT_ROOT/container-krun-runtime-logs-clean-${STAMP}-$$.tar.gz"
-mkdir -p "$OUT"
-FAILURES=0
-PASSES=0
+mkdir -p "$RESULT_DIR"
 
-pass() { PASSES=$((PASSES + 1)); echo "PASS: $*" | tee -a "$OUT/results.txt"; }
-fail() { FAILURES=$((FAILURES + 1)); echo "FAIL: $*" | tee -a "$OUT/results.txt" >&2; }
-run() {
-  local name="$1"
-  shift
-  {
-    printf '$'
-    printf ' %q' "$@"
-    printf '\n'
-    "$@"
-    local status=$?
-    printf '\nexit_status=%d\n' "$status"
-    return "$status"
-  } >"$OUT/$name.txt" 2>&1
-}
-require_run() {
-  local name="$1" label="$2"
-  shift 2
-  if run "$name" "$@"; then
-    pass "$label"
-  else
-    fail "$label"
-    finish
-    exit 1
-  fi
-}
+# shellcheck source=scripts/validation_common.sh
+source "$(dirname "${BASH_SOURCE[0]}")/validation_common.sh"
+
 cleanup() {
   set +e
   container delete --force "$LOG_ID" >/dev/null 2>&1 || true
@@ -86,12 +61,12 @@ finish() {
     echo "passes=$PASSES"
     echo "failures=$FAILURES"
     echo "git_head=$(git rev-parse HEAD 2>/dev/null || true)"
-  } >"$OUT/SUMMARY.txt"
-  container list --all >"$OUT/container-list-final.txt" 2>&1 || true
+  } >"$RESULT_DIR/SUMMARY.txt"
+  container list --all >"$RESULT_DIR/container-list-final.txt" 2>&1 || true
   /bin/ps -axo pid=,ppid=,etime=,rss=,command= \
     | grep -E 'container-krun-runtime|container-krun-vmm-helper' \
-    | grep -v grep >"$OUT/runtime-processes-final.txt" || true
-  tar -czf "$ARCHIVE" -C "$RESULT_ROOT" "$(basename "$OUT")"
+    | grep -v grep >"$RESULT_DIR/runtime-processes-final.txt" || true
+  tar -czf "$ARCHIVE" -C "$RESULT_ROOT" "$(basename "$RESULT_DIR")"
   echo "archive: $ARCHIVE"
 }
 trap cleanup EXIT INT TERM
@@ -101,7 +76,7 @@ trap cleanup EXIT INT TERM
   echo "container_version=$(container --version 2>&1 || true)"
   echo "runtime=$RUNTIME"
   echo "image=$IMAGE"
-} >"$OUT/environment.txt"
+} >"$RESULT_DIR/environment.txt"
 
 if ((INSTALL)); then
   require_run mise_doctor "mise run doctor" mise run doctor
@@ -119,24 +94,24 @@ require_run log_start "log test container started" \
 
 log_deadline=$((SECONDS + 15))
 while ((SECONDS < log_deadline)); do
-  container logs "$LOG_ID" >"$OUT/container-logs-running.txt" 2>&1 || true
-  if grep -Fq 'krun-log-stdout' "$OUT/container-logs-running.txt" \
-    && grep -Fq 'krun-log-stderr' "$OUT/container-logs-running.txt"; then
+  container logs "$LOG_ID" >"$RESULT_DIR/container-logs-running.txt" 2>&1 || true
+  if grep -Fq 'krun-log-stdout' "$RESULT_DIR/container-logs-running.txt" \
+    && grep -Fq 'krun-log-stderr' "$RESULT_DIR/container-logs-running.txt"; then
     break
   fi
   sleep 0.2
 done
-if grep -Fq 'krun-log-stdout' "$OUT/container-logs-running.txt" \
-  && grep -Fq 'krun-log-stderr' "$OUT/container-logs-running.txt"; then
+if grep -Fq 'krun-log-stdout' "$RESULT_DIR/container-logs-running.txt" \
+  && grep -Fq 'krun-log-stderr' "$RESULT_DIR/container-logs-running.txt"; then
   pass "container logs persists detached stdout and stderr"
 else
   fail "container logs persists detached stdout and stderr"
 fi
 
 require_run log_stop "log test container stopped" container stop "$LOG_ID"
-if run container_logs_stopped container logs "$LOG_ID" \
-  && grep -Fq 'krun-log-stdout' "$OUT/container_logs_stopped.txt" \
-  && grep -Fq 'krun-log-stderr' "$OUT/container_logs_stopped.txt"; then
+if run_capture container_logs_stopped container logs "$LOG_ID" \
+  && grep -Fq 'krun-log-stdout' "$RESULT_DIR/container_logs_stopped.txt" \
+  && grep -Fq 'krun-log-stderr' "$RESULT_DIR/container_logs_stopped.txt"; then
   pass "container logs remains readable after stop"
 else
   fail "container logs remains readable after stop"
@@ -154,7 +129,7 @@ require_run clean_seed "rootfs and volume seeded with reclaimable blocks" \
 require_run clean_running "container clean trims writable rootfs and volume" container clean "$CLEAN_ID"
 require_run clean_health "container remains usable after clean" container exec "$CLEAN_ID" sh -c 'printf clean-health-ok'
 require_run clean_stop "clean test container stopped" container stop "$CLEAN_ID"
-if run clean_stopped container clean "$CLEAN_ID"; then
+if run_capture clean_stopped container clean "$CLEAN_ID"; then
   fail "container clean rejects stopped containers"
 else
   pass "container clean rejects stopped containers"

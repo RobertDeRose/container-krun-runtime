@@ -16,12 +16,12 @@ import signal
 import socket
 import subprocess
 import tarfile
-import threading
 import time
 from typing import Any, Iterator
 import urllib.request
 
 import native_vmnet_validation as native
+from native_vmnet_validation import native_trace_many, require
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 RUNTIME = 'container-krun-runtime'
@@ -30,6 +30,7 @@ HELPER_JOB_PREFIX = 'com.github.robertderose.container-krun-runtime.vmm.'
 
 @dataclass
 class ContainerEvidence:
+    """Captures the live helper and Apple allocation for one test VM."""
     container_id: str
     bundle: Path
     config: dict[str, Any]
@@ -37,91 +38,17 @@ class ContainerEvidence:
     inspect: list[dict[str, Any]]
 
 
-def require(condition: bool, message: str) -> None:
-    if not condition:
-        raise RuntimeError(message)
-
-
-def lifecycle_events(text: str) -> list[dict[str, str]]:
-    return [dict(re.findall(r'\[([a-z_]+)=([^\]]*)\]', line))
-            for line in text.splitlines() if line.startswith('helper lifecycle ')]
-
-
-def native_trace_many(text: str, config: dict[str, Any], uid: int, gid: int) -> int:
-    networks = config.get('networks')
-    require(isinstance(networks, list) and networks, 'native validation requires at least one NIC')
-    if len(networks) == 1:
-        return native.native_trace(text, config, uid, gid)
-
-    require('retained until process exit' not in text, 'native lifecycle timed out or retained resources')
-    events = lifecycle_events(text)
-    names = [event.get('event') for event in events]
-    for name in ('helper start', 'libkrun loaded', 'context created', 'helper privileges dropped',
-                 'basic VM configuration complete', 'device configuration complete', 'krun_start_enter start'):
-        require(names.count(name) == 1, f'expected exactly one {name!r} event')
-    ready = [event for event in events if event.get('event') == 'native vmnet interface ready']
-    require(len(ready) == len(networks),
-            f'expected {len(networks)} native interface-ready events, found {len(ready)}')
-    by_index: dict[int, dict[str, str]] = {}
-    for event in ready:
-        index = int(event.get('network_index', '-1'))
-        require(index not in by_index, f'duplicate native network index {index}')
-        by_index[index] = event
-    require(sorted(by_index) == list(range(len(networks))), 'native network indices are incomplete')
-
-    start_index = names.index('helper start')
-    load_index = names.index('libkrun loaded')
-    context_index = names.index('context created')
-    drop_index = names.index('helper privileges dropped')
-    basic_index = names.index('basic VM configuration complete')
-    device_index = names.index('device configuration complete')
-    enter_index = names.index('krun_start_enter start')
-    ready_indices = [events.index(by_index[index]) for index in range(len(networks))]
-    require(
-        start_index < load_index < context_index < min(ready_indices),
-        'native setup ordering before NICs is incorrect',
-    )
-    require(max(ready_indices) < drop_index < basic_index < device_index < enter_index,
-            'native NIC/drop/guest-start ordering is incorrect')
-
-    start = events[start_index]
-    require(start.get('uid') == '0' and start.get('euid') == '0', 'native setup did not start as root')
-    loaded = events[load_index]
-    require(loaded.get('path') == str(native.LIBRARY), 'VMM loaded unexpected libkrun')
-    require(events[context_index].get('default_firmware') == 'disabled', 'default firmware lookup was not disabled')
-    dropped = events[drop_index]
-    for key, value in {'uid': str(uid), 'euid': str(uid), 'gid': str(gid), 'egid': str(gid),
-                       'root_regain_blocked': 'true'}.items():
-        require(dropped.get(key) == value, f'privilege-drop attestation mismatch: {key}')
-    pid = int(dropped['pid'])
-    require(pid > 1 and start.get('pid') == str(pid), 'helper PID changed or is invalid')
-
-    for index, interface in enumerate(networks):
-        require(
-            'socketPath' not in interface
-            and interface.get('features') == native.VMNET_NATIVE_TCP_FEATURES
-            and interface.get('flags') == 0,
-            f'network {index} does not use the required native vmnet native TCP feature set',
-        )
-        event = by_index[index]
-        expected = {
-            'api': 'krun_add_net_vmnet_shared',
-            'backend': 'libkrun-vmnet-shared',
-            'network_index': str(index),
-            'features': str(native.VMNET_NATIVE_TCP_FEATURES),
-            'flags': '0',
-            'vmnet_api': 'vmnet_start_interface',
-            'guest_dhcp': 'false',
-            'isolated': 'true',
-            'gateway': interface['ipv4Gateway'],
-            'netmask': interface['ipv4Mask'],
-        }
-        for key, value in expected.items():
-            require(event.get(key) == value, f'native network {index} attestation mismatch: {key}')
-    return pid
+def require_rejection(result: native.Result, *diagnostics: str) -> None:
+    """Requires a completed command that failed for the expected reason."""
+    require(not result.timed_out and result.code > 0 and result.code != 124,
+            f'expected rejection, got exit {result.code}')
+    for diagnostic in diagnostics:
+        require(re.search(diagnostic, result.output, re.IGNORECASE) is not None,
+                f'missing expected diagnostic {diagnostic!r}')
 
 
 def container_attachments(inspect: Any) -> list[dict[str, Any]]:
+    """Returns nonempty live attachments for a single inspected container."""
     require(isinstance(inspect, list) and len(inspect) == 1, 'expected one inspected container')
     attachments = inspect[0].get('status', {}).get('networks', [])
     require(isinstance(attachments, list) and attachments, 'container has no live network attachments')
@@ -129,6 +56,7 @@ def container_attachments(inspect: Any) -> list[dict[str, Any]]:
 
 
 def has_connected_route(routes: str, network: ipaddress.IPv4Network, device: str) -> bool:
+    """Checks for an on-link route to the subnet through the requested NIC."""
     expected = str(network)
     for line in routes.splitlines():
         fields = line.split()
@@ -144,6 +72,7 @@ def has_connected_route(routes: str, network: ipaddress.IPv4Network, device: str
 
 
 def wait_for_exec(container_id: str, timeout: float = 20) -> None:
+    """Waits for guest command execution or raises at the readiness deadline."""
     deadline = time.monotonic() + timeout
     last = ''
     while time.monotonic() < deadline:
@@ -156,16 +85,19 @@ def wait_for_exec(container_id: str, timeout: float = 20) -> None:
 
 
 def wait_pid_gone(pid: int, timeout: float = 10) -> bool:
+    """Returns whether the helper exited before the deadline."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         result = subprocess.run(['/bin/ps', '-p', str(pid), '-o', 'pid='], capture_output=True, text=True, timeout=2)
-        if result.returncode != 0 or not result.stdout.strip():
+        if result.returncode == 1 and not result.stdout.strip() and not result.stderr.strip():
             return True
+        require(result.returncode == 0, f'could not verify helper PID {pid}: {result.stderr}')
         time.sleep(0.1)
     return False
 
 
 def http_get(address: str, port: int, expected: str, timeout: float = 10) -> None:
+    """Retries a direct HTTP request until the expected body arrives or time runs out."""
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     deadline = time.monotonic() + timeout
     last: Exception | None = None
@@ -182,12 +114,14 @@ def http_get(address: str, port: int, expected: str, timeout: float = 10) -> Non
 
 
 def free_port(kind: int) -> int:
+    """Returns a currently free loopback port without reserving it."""
     with socket.socket(socket.AF_INET, kind) as sock:
         sock.bind(('127.0.0.1', 0))
         return int(sock.getsockname()[1])
 
 
 def recv_exact(sock: Any, length: int) -> bytes:
+    """Reads a full echo payload or raises on premature EOF."""
     data = bytearray()
     while len(data) < length:
         chunk = sock.recv(length - len(data))
@@ -199,6 +133,7 @@ def recv_exact(sock: Any, length: int) -> bytes:
 
 def tcp_echo_address(address: str, port: int, payload: bytes, *, timeout: float = 20,
                      description: str = 'TCP echo') -> None:
+    """Verifies an exact TCP echo at the specified endpoint within a deadline."""
     deadline = time.monotonic() + timeout
     last: Exception | None = None
     while time.monotonic() < deadline:
@@ -216,11 +151,13 @@ def tcp_echo_address(address: str, port: int, payload: bytes, *, timeout: float 
 
 
 def tcp_echo(port: int, payload: bytes, timeout: float = 20) -> None:
+    """Checks a published TCP port on loopback."""
     tcp_echo_address('127.0.0.1', port, payload, timeout=timeout, description='TCP publication')
 
 
 def udp_echo_address(address: str, port: int, payload: bytes, *, timeout: float = 20,
                      description: str = 'UDP echo') -> None:
+    """Verifies a matching UDP reply from the requested endpoint."""
     deadline = time.monotonic() + timeout
     last: Exception | None = None
     while time.monotonic() < deadline:
@@ -238,10 +175,12 @@ def udp_echo_address(address: str, port: int, payload: bytes, *, timeout: float 
 
 
 def udp_echo(port: int, payload: bytes, timeout: float = 20) -> None:
+    """Checks a published UDP port on loopback."""
     udp_echo_address('127.0.0.1', port, payload, timeout=timeout, description='UDP publication')
 
 
 def bindable(kind: int, port: int) -> bool:
+    """Checks whether a loopback port can be reclaimed after teardown."""
     try:
         with socket.socket(socket.AF_INET, kind) as sock:
             if kind == socket.SOCK_STREAM:
@@ -254,6 +193,11 @@ def bindable(kind: int, port: int) -> bool:
 
 @contextmanager
 def reserve_tcp_port() -> Iterator[int]:
+    """Holds a listening socket open to provoke a bind collision.
+
+    Yields:
+        The occupied loopback TCP port.
+    """
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.bind(('127.0.0.1', 0))
     sock.listen(1)
@@ -264,6 +208,7 @@ def reserve_tcp_port() -> Iterator[int]:
 
 
 def legacy_source_violations(root: Path = PROJECT_ROOT) -> list[str]:
+    """Lists references to the retired packet backend in production files."""
     roots = [root / 'Sources', root / 'plugin']
     files = [root / 'mise.toml', root / 'scripts/install_native_vmnet.sh', root / 'scripts/build_native_libkrun.sh']
     for directory in roots:
@@ -282,36 +227,30 @@ def legacy_source_violations(root: Path = PROJECT_ROOT) -> list[str]:
     return violations
 
 
-def copy_bundle_named(run: native.Run, bundle: Path, prefix: str) -> None:
-    for path in bundle.glob('krun*'):
-        if path.is_file() and not path.is_symlink() and path.suffix in ('.log', '.json'):
-            target = run.directory / f'{prefix}-{path.name}'
-            target.write_bytes(path.read_bytes())
-    boot = bundle / 'boot.log'
-    if boot.is_file():
-        (run.directory / f'{prefix}-boot.log').write_bytes(boot.read_bytes())
-
-
 def helper_job(container_id: str, uid: int | None = None) -> str:
-    """The launchd service target the runtime bootstraps for a container's VMM helper."""
+    """Returns the launchd service target for a container's VMM helper."""
     safe = re.sub(r'[^A-Za-z0-9._-]', '_', container_id)
     return f'gui/{os.getuid() if uid is None else uid}/{HELPER_JOB_PREFIX}{safe}'
 
 
 def wait_helper_job_unloaded(container_id: str, timeout: float = 10) -> bool:
+    """Waits for launchd to confirm that the helper job is absent."""
     deadline = time.monotonic() + timeout
     while True:
         result = subprocess.run(['launchctl', 'print', helper_job(container_id)],
                                 stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
         if result.returncode != 0:
-            return True
+            return b'could not find service' in result.stderr.lower()
         if time.monotonic() >= deadline:
             return False
         time.sleep(0.2)
 
 
 class Acceptance:
+    """Owns the test networks, containers and process observer for a full run."""
+
     def __init__(self, args: argparse.Namespace, run: native.Run, system: dict[str, Any], prefix: str) -> None:
+        """Begins observation before any acceptance workloads start."""
         self.args = args
         self.run = run
         self.system = system
@@ -319,37 +258,29 @@ class Acceptance:
         self.app_root = Path(system['paths']['appRoot'])
         self.created_containers: set[str] = set()
         self.created_networks: set[str] = set()
-        self.baseline_processes = native.processes(run.command(
-            'processes-before', ['/bin/ps', '-axo', 'pid=,ppid=,uid=,gid=,command=']))
-        self.baseline_helpers = native.external_helpers(self.baseline_processes)
-        self.baseline_dirs = set(Path('/tmp').glob('container-krun-net-*'))
-        self.snapshots: list[dict[str, Any]] = []
-        self.observer_errors: list[str] = []
-        self.stop_observer = threading.Event()
-        self.observer = threading.Thread(target=self._observe, daemon=True)
-        self.observer.start()
-
-    def _observe(self) -> None:
-        argv = ['/bin/ps', '-axo', 'pid=,ppid=,uid=,gid=,command=']
-        while not self.stop_observer.is_set():
-            try:
-                output = subprocess.run(argv, check=True, capture_output=True, text=True, timeout=2).stdout
-                current = native.processes(output)
-                self.snapshots.append({
-                    'monotonic': time.monotonic(),
-                    'new_external_helpers': sorted(native.external_helpers(current) - self.baseline_helpers),
-                    'new_socket_directories': sorted(str(path) for path in
-                        set(Path('/tmp').glob('container-krun-net-*')) - self.baseline_dirs),
-                })
-            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-                self.observer_errors.append(str(error))
-            self.stop_observer.wait(0.1)
+        self.observer = native.BackendObserver(run)
 
     def bundle(self, container_id: str) -> Path:
+        """Locates the Apple-managed bundle for a test container."""
         return self.app_root / 'containers' / container_id
 
     def start(self, suffix: str, networks: list[str], *, publishes: list[str] | None = None,
               command: list[str] | None = None) -> ContainerEvidence:
+        """Starts a tracked test container and checks its live helper and NICs.
+
+        Args:
+            suffix: Unique scenario label used in the container name and evidence.
+            networks: Requested networks in guest interface order.
+            publishes: Optional host-to-guest port specifications.
+            command: Guest command, defaulting to the keepalive process.
+
+        Returns:
+            Live container and helper evidence for later checks and teardown.
+
+        Raises:
+            RuntimeError: Startup or verification fails. The container remains
+                tracked for cleanup even if the CLI timed out.
+        """
         container_id = f'{self.prefix}-{suffix}'
         argv = ['container', 'run', '-d', '--name', container_id, '--runtime', RUNTIME]
         for network in networks:
@@ -366,17 +297,17 @@ class Acceptance:
             time.sleep(0.1)
         require((bundle / 'krun-vmm.log').is_file() and (bundle / 'krun-vmm.json').is_file(),
                 f'{container_id} VMM evidence did not appear')
-        copy_bundle_named(self.run, bundle, suffix)
+        self.run.copy_bundle(bundle, suffix)
         config = json.loads((bundle / 'krun-vmm.json').read_text())
         text = (bundle / 'krun-vmm.log').read_text()
         helper_pid = native_trace_many(text, config, os.getuid(), os.getgid())
         current = native.processes(self.run.command(
-            f'{suffix}-processes-live', ['/bin/ps', '-axo', 'pid=,ppid=,uid=,gid=,command=']))
+            f'{suffix}-processes-live', native.PS_COMMAND))
         require(helper_pid in current, f'{container_id} VMM helper is not live')
         uid, gid, process_command = current[helper_pid]
         require((uid, gid) == (os.getuid(), os.getgid()), f'{container_id} VMM did not drop privileges')
         require(str(native.HELPER) in process_command, f'{container_id} attested PID is not protected helper')
-        require(not native.external_helpers(current) - self.baseline_helpers, 'external vmnet-helper appeared')
+        require(not native.external_helpers(current) - self.observer.baseline_helpers, 'external vmnet-helper appeared')
         job = self.run.command(f'{suffix}-helper-job', ['launchctl', 'print', helper_job(container_id)])
         require('spawn type = interactive' in job,
                 f'{container_id} VMM helper is not an Interactive launchd job')
@@ -384,8 +315,9 @@ class Acceptance:
         return ContainerEvidence(container_id, bundle, config, helper_pid, inspected)
 
     def stop_delete(self, evidence: ContainerEvidence, suffix: str) -> None:
+        """Checks graceful stop, deletion, helper exit and launchd job removal."""
         self.run.command(f'{suffix}-stop', ['container', 'stop', '--time', '5', evidence.container_id], timeout=20)
-        copy_bundle_named(self.run, evidence.bundle, f'{suffix}-stopped')
+        self.run.copy_bundle(evidence.bundle, f'{suffix}-stopped')
         log = (evidence.bundle / 'krun-vmm.log').read_text()
         native.vmm_stop_evidence(log)
         require(
@@ -399,15 +331,23 @@ class Acceptance:
         self.created_containers.discard(evidence.container_id)
 
     def force_delete(self, container_id: str, suffix: str) -> None:
+        """Keeps the ID tracked until inspection explicitly confirms absence.
+
+        Raises:
+            RuntimeError: Deletion times out or disappearance cannot be verified.
+        """
         result = native.run_command(['container', 'delete', '--force', container_id],
                                     self.run.directory / f'{suffix}-force-delete.txt', 20)
+        require(not result.timed_out and result.code != 124, f'delete timed out for {container_id}')
+        inspect = native.run_command(['container', 'inspect', container_id],
+                                     self.run.directory / f'{suffix}-after-force-delete-inspect.txt', 5)
+        require_rejection(inspect, rf'container not found:\s+{re.escape(container_id)}(?:\s|$)')
         if result.code != 0:
-            inspect = native.run_command(['container', 'inspect', container_id],
-                                         self.run.directory / f'{suffix}-after-force-delete-inspect.txt', 5)
-            require(inspect.code != 0, f'{container_id} still exists after force delete failure')
+            require_rejection(result, r'not found|does not exist|notFound')
         self.created_containers.discard(container_id)
 
     def create_network(self, suffix: str, subnet: str, variant: str = 'allocationOnly') -> str:
+        """Creates a uniquely named test network and tracks it for cleanup."""
         name = f'knv-{self.prefix.rsplit("-", 1)[-1]}-{suffix}'
         self.run.command(f'network-{suffix}-create',
                          ['container', 'network', 'create', '--subnet', subnet, '--option', f'variant={variant}', name])
@@ -415,37 +355,39 @@ class Acceptance:
         return name
 
     def delete_network(self, name: str, suffix: str) -> None:
+        """Removes a network from tracking only after successful deletion."""
         self.run.command(f'network-{suffix}-delete', ['container', 'network', 'delete', name])
         self.created_networks.discard(name)
 
     def close(self) -> None:
-        for container_id in list(self.created_containers):
-            native.run_command(['container', 'delete', '--force', container_id],
-                               self.run.directory / f'cleanup-{container_id}.txt', 20)
-        for network in list(self.created_networks):
-            native.run_command(['container', 'network', 'delete', network],
-                               self.run.directory / f'cleanup-network-{network}.txt', 20)
-        self.stop_observer.set()
-        self.observer.join(timeout=3)
-        if self.observer.is_alive():
-            self.observer_errors.append('process observer did not exit')
-        (self.run.directory / 'backend-observations.json').write_text(json.dumps(
-            {'samples': self.snapshots, 'errors': self.observer_errors}, indent=2) + '\n')
-        clean = (bool(self.snapshots) and not self.observer_errors and
-                 all(not sample['new_external_helpers'] and not sample['new_socket_directories']
-                     for sample in self.snapshots))
-        self.run.record('no external packet helper or legacy socket fallback during acceptance', clean)
+        """Attempts all remaining deletions and records failures before ending observation."""
+        for container_id in sorted(self.created_containers):
+            try:
+                self.force_delete(container_id, f'cleanup-{container_id}')
+            except (OSError, RuntimeError) as error:
+                self.run.record(f'cleanup container {container_id}', False, str(error))
+        for network in sorted(self.created_networks):
+            try:
+                self.delete_network(network, f'cleanup-{network}')
+            except (OSError, RuntimeError) as error:
+                self.run.record(f'cleanup network {network}', False, str(error))
+        self.run.record('all acceptance resources removed',
+                        not self.created_containers and not self.created_networks)
+        self.observer.close()
 
 
 def stats(run: native.Run, label: str, container_id: str) -> Any:
+    """Captures one JSON statistics sample for the test container."""
     return json.loads(run.command(label, ['container', 'stats', '--no-stream', '--format', 'json', container_id]))
 
 
 def start_http(run: native.Run, label: str, container_id: str, token: str) -> None:
+    """Starts a guest HTTP endpoint that serves the scenario token."""
     run.command(label, ['container', 'exec', container_id, *native.guest_http_command(token)])
 
 
 def validate_bidirectional(run: native.Run, evidence: ContainerEvidence, suffix: str, token: str) -> None:
+    """Checks traffic in both directions and verifies byte counter growth."""
     attachments = container_attachments(evidence.inspect)
     require(len(attachments) == 1, f'{evidence.container_id} expected one attachment')
     address = str(ipaddress.IPv4Interface(attachments[0]['ipv4Address']).ip)
@@ -466,6 +408,7 @@ def validate_bidirectional(run: native.Run, evidence: ContainerEvidence, suffix:
 
 
 def concurrent_phase(acc: Acceptance) -> None:
+    """Checks distinct addresses and independent lifetimes on a shared subnet."""
     run = acc.run
     a = acc.start('concurrent-a', [acc.args.network])
     b = acc.start('concurrent-b', [acc.args.network])
@@ -494,6 +437,7 @@ def concurrent_phase(acc: Acceptance) -> None:
 
 
 def multi_nic_phase(acc: Acceptance) -> None:
+    """Checks NIC order, routes, explicit selection and partial startup rollback."""
     run = acc.run
     net_a = acc.create_network('a', acc.args.subnet_a)
     net_b = acc.create_network('b', acc.args.subnet_b)
@@ -528,19 +472,27 @@ def multi_nic_phase(acc: Acceptance) -> None:
         (run.directory / f'multinic-host-to-guest-{index}.txt').write_text(f'{address.ip}:8080 {token}\n')
     acc.stop_delete(evidence, 'multinic')
 
-    # Exercise rollback after the first valid attachment has been allocated and the second
-    # attachment is rejected as a reserved network.
     bad = acc.create_network('reserved', acc.args.subnet_bad, variant='reserved')
-    bad_id = f'{acc.prefix}-multinic-partial'
-    acc.created_containers.add(bad_id)
-    result = native.run_command(
-        ['container', 'run', '-d', '--name', bad_id, '--runtime', RUNTIME,
-         '--network', net_a, '--network', bad, acc.args.image, *native.guest_keepalive_command()],
-        run.directory / 'multinic-partial-run.txt', acc.args.boot_timeout)
-    require(result.code != 0, 'reserved second attachment unexpectedly started')
-    run.record('partial multi-network startup rejected', True)
-    acc.force_delete(bad_id, 'multinic-partial')
+    run.command('reserved-inspect', ['container', 'network', 'inspect', bad])
+    # Test explicit selection alone, then rollback after a valid first allocation.
+    for suffix, networks in [('reserved', [bad]), ('multinic-partial', [net_a, bad])]:
+        bad_id = f'{acc.prefix}-{suffix}'
+        acc.created_containers.add(bad_id)
+        flags = [flag for name in networks for flag in ('--network', name)]
+        result = native.run_command(
+            ['container', 'run', '-d', '--name', bad_id, '--runtime', RUNTIME,
+             *flags, acc.args.image, *native.guest_keepalive_command()],
+            run.directory / f'{suffix}-run.txt', acc.args.boot_timeout)
+        require_rejection(result, rf'network {re.escape(bad)} is incompatible with {RUNTIME}',
+                          'expected plugin container-network-vmnet, mode nat, and option variant=allocationOnly',
+                          'variant reserved')
+        require(wait_helper_job_unloaded(bad_id), 'reserved network left a helper job')
+        run.record(f'{suffix} startup rejected', True)
+        acc.force_delete(bad_id, suffix)
     recovery = acc.start('multinic-recovery', [net_a])
+    configured = recovery.inspect[0]['configuration']['networks']
+    require([item['network'] for item in configured] == [net_a],
+            'explicit compatible network selection was not preserved')
     acc.stop_delete(recovery, 'multinic-recovery')
     acc.delete_network(bad, 'reserved')
     acc.delete_network(net_a, 'a')
@@ -549,6 +501,7 @@ def multi_nic_phase(acc: Acceptance) -> None:
 
 
 def capture_port_diagnostics(run: native.Run, evidence: ContainerEvidence) -> None:
+    """Saves host and guest evidence for a publication failure."""
     commands = {
         'ports-diagnostic-processes': ['container', 'exec', evidence.container_id, 'ps'],
         'ports-diagnostic-listeners': [
@@ -579,6 +532,7 @@ def capture_port_diagnostics(run: native.Run, evidence: ContainerEvidence) -> No
 
 
 def local_network_privacy_denied(run: native.Run) -> bool:
+    """Checks collected logs for the macOS backend route denial diagnostic."""
     logs = run.directory / 'ports-diagnostic-forwarder-logs.txt'
     if not logs.is_file():
         return False
@@ -587,6 +541,7 @@ def local_network_privacy_denied(run: native.Run) -> bool:
 
 
 def record_blocked(run: native.Run, name: str, detail: str) -> None:
+    """Records a platform blocker that prevents a successful acceptance result."""
     text = f'BLOCKED: {name}: {detail}'
     print(text, flush=True)
     run.results.append(text)
@@ -594,6 +549,7 @@ def record_blocked(run: native.Run, name: str, detail: str) -> None:
 
 
 def port_phase(acc: Acceptance) -> None:
+    """Exercises TCP and UDP publication, collision rollback and port reuse."""
     run = acc.run
     tcp_port = free_port(socket.SOCK_STREAM)
     udp_port = free_port(socket.SOCK_DGRAM)
@@ -649,9 +605,9 @@ def port_phase(acc: Acceptance) -> None:
     require(bindable(socket.SOCK_STREAM, tcp_port), 'published TCP port was not released')
     require(bindable(socket.SOCK_DGRAM, udp_port), 'published UDP port was not released')
 
-    # Fail after at least one forwarder can bind and verify rollback/reuse.
-    first_port = free_port(socket.SOCK_STREAM)
+    # Keep the colliding port reserved until rollback has been observed.
     with reserve_tcp_port() as occupied:
+        first_port = free_port(socket.SOCK_STREAM)
         fail_id = f'{acc.prefix}-port-partial'
         acc.created_containers.add(fail_id)
         result = native.run_command(
@@ -660,16 +616,18 @@ def port_phase(acc: Acceptance) -> None:
              '--publish', f'127.0.0.1:{occupied}:8083/tcp',
              acc.args.image, *native.guest_keepalive_command()],
             run.directory / 'port-partial-run.txt', acc.args.boot_timeout)
-        require(result.code != 0, 'occupied host port did not reject bootstrap')
+        require_rejection(result, r'address already in use|EADDRINUSE|errno(?:Code)?[=: ]+48\b')
+        require(wait_helper_job_unloaded(fail_id), 'port collision left a helper job')
+        require(bindable(socket.SOCK_STREAM, first_port), 'partial forwarder was not released')
         run.record('partial published-port bootstrap rejected', True)
         acc.force_delete(fail_id, 'port-partial')
-    require(bindable(socket.SOCK_STREAM, first_port), 'forwarder opened before failure was not released')
-    recovery = acc.start('port-recovery', [acc.args.network])
+    recovery = acc.start('port-recovery', [acc.args.network], publishes=[f'127.0.0.1:{first_port}:8082/tcp'])
     acc.stop_delete(recovery, 'port-recovery')
     run.record('published-port rollback leaves native network reusable', True)
 
 
 def abnormal_phase(acc: Acceptance) -> None:
+    """Checks helper job removal and network reuse after abrupt VMM exit."""
     run = acc.run
     evidence = acc.start('crash', [acc.args.network])
     os.kill(evidence.helper_pid, signal.SIGKILL)
@@ -686,7 +644,7 @@ def abnormal_phase(acc: Acceptance) -> None:
 
 
 def run_regressions(args: argparse.Namespace, run: native.Run) -> None:
-    # Native acceptance replaces the old helper-specific networking/multi-network/port collectors.
+    """Runs the remaining runtime collectors with individual deadlines."""
     commands = [
         ('runtime-regression', ['scripts/validate_runtime_regression.sh', '--memory-observe-seconds', '0']),
         ('init-regression', ['scripts/validate_init.sh']),
@@ -705,6 +663,7 @@ def run_regressions(args: argparse.Namespace, run: native.Run) -> None:
 
 
 def main() -> int:
+    """Archives all acceptance results and fails on blocked or failed checks."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--network', default='default')
     parser.add_argument('--image', default='alpine:3.20')
@@ -742,7 +701,7 @@ def main() -> int:
     try:
         require(os.uname().sysname == 'Darwin', 'native vmnet acceptance requires macOS')
         system = json.loads(run.command('system-status', ['container', 'system', 'status', '--format', 'json']))
-        install_root = Path(system['paths']['installRoot'])
+        install_root = Path(os.environ.get('INSTALL_ROOT') or system['paths']['installRoot'])
         native.validate_install(run, install_root)
         violations = legacy_source_violations()
         (directory / 'legacy-source-violations.txt').write_text('\n'.join(violations) + ('\n' if violations else ''))
@@ -759,7 +718,7 @@ def main() -> int:
             print(f'PHASE: {name}', flush=True)
             phase(acceptance)
         if not args.skip_regression:
-            print('PHASE: non-superseded full regression collectors', flush=True)
+            print('PHASE: runtime regression collectors', flush=True)
             run_regressions(args, run)
     except (Exception, KeyboardInterrupt) as error:
         run.record('native vmnet acceptance', False, f'{type(error).__name__}: {error}')
@@ -775,7 +734,7 @@ def main() -> int:
     summary = {
         'success': not failed and not blocked,
         'scope': (
-            'native vmnet steps 2-6: concurrency, multi-NIC, publications, abnormal cleanup, '
+            'native vmnet: concurrency, multi-NIC, publications, abnormal cleanup, '
             'legacy-removal/regression gate'
         ),
         'results': run.results,

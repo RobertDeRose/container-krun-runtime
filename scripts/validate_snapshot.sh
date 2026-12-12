@@ -35,37 +35,37 @@ for c in container mise git tar python3 ps; do command -v "$c" >/dev/null || { e
 STAMP="$(date -u '+%Y%m%dT%H%M%SZ')"
 PREFIX="krun-snapshot-${STAMP}-$$"
 ID="$PREFIX-live"
-OUT="$RESULT_ROOT/snapshot-${STAMP}-$$"
+RESULT_DIR="$RESULT_ROOT/snapshot-${STAMP}-$$"
 ARCHIVE="$RESULT_ROOT/container-krun-runtime-snapshot-${STAMP}-$$.tar.gz"
-mkdir -p "$OUT"
-FAILURES=0
-PASSES=0
-pass(){ PASSES=$((PASSES+1)); echo "PASS: $*" | tee -a "$OUT/results.txt"; }
-fail(){ FAILURES=$((FAILURES+1)); echo "FAIL: $*" | tee -a "$OUT/results.txt" >&2; }
-run(){ local n="$1"; shift; { printf '$'; printf ' %q' "$@"; printf '\n'; "$@"; local r=$?; printf '\nexit_status=%d\n' "$r"; return "$r"; } >"$OUT/$n.txt" 2>&1; }
-wait_cleanup(){ local deadline=$((SECONDS+10)); while ((SECONDS<deadline)); do /bin/ps -axo command= | grep -F -- "$ID" | grep -Eq 'container-krun-runtime|container-krun-vmm-helper' || return 0; sleep .2; done; return 1; }
-archive_results(){
+mkdir -p "$RESULT_DIR"
+
+# shellcheck source=scripts/validation_common.sh
+source "$(dirname "${BASH_SOURCE[0]}")/validation_common.sh"
+
+finish() {
   {
     echo "runtime=$RUNTIME"
     echo "image=$IMAGE"
     echo "passes=$PASSES"
     echo "failures=$FAILURES"
-  } >"$OUT/SUMMARY.txt"
-  tar -czf "$ARCHIVE" -C "$RESULT_ROOT" "$(basename "$OUT")"
+  } >"$RESULT_DIR/SUMMARY.txt"
+  tar -czf "$ARCHIVE" -C "$RESULT_ROOT" "$(basename "$RESULT_DIR")"
   echo "archive: $ARCHIVE"
 }
-require_run(){
-  local name="$1" label="$2"
-  shift 2
-  if run "$name" "$@"; then
+
+check() {
+  local label="$1"
+  shift
+  if "$@"; then
     pass "$label"
-    return 0
+  else
+    fail "$label"
   fi
-  fail "$label"
-  archive_results
-  exit 1
 }
-cleanup(){ container delete --force "$ID" >/dev/null 2>&1 || true; }
+
+cleanup() {
+  container delete --force "$ID" >/dev/null 2>&1 || true
+}
 trap cleanup EXIT INT TERM
 
 {
@@ -73,7 +73,7 @@ trap cleanup EXIT INT TERM
   echo "container_version=$(container --version 2>&1 || true)"
   echo "runtime=$RUNTIME"
   echo "image=$IMAGE"
-} >"$OUT/environment.txt"
+} >"$RESULT_DIR/environment.txt"
 
 if ((INSTALL)); then
   require_run mise_doctor "mise run doctor" mise run doctor
@@ -90,22 +90,25 @@ require_run start "snapshot test container started" \
 require_run seed "seeded root filesystem" \
   container exec "$ID" sh -c 'printf before-export >/snapshot-before.txt; sync'
 
-LIVE_TAR="$OUT/live-export.tar"
-run live_export container export --output "$LIVE_TAR" "$ID" && pass "live container export" || fail "live container export"
-if tar -tf "$LIVE_TAR" >"$OUT/live-export-list.txt" 2>&1 && grep -q 'snapshot-before.txt' "$OUT/live-export-list.txt"; then
-  member="$(grep 'snapshot-before.txt' "$OUT/live-export-list.txt" | head -1)"
-  tar -xOf "$LIVE_TAR" "$member" >"$OUT/live-export-value.txt" 2>&1 || true
-  grep -qx 'before-export' "$OUT/live-export-value.txt" && pass "export contains pre-freeze data" || fail "export contains pre-freeze data"
+LIVE_TAR="$RESULT_DIR/live-export.tar"
+check "live container export" \
+  run_capture live_export container export --output "$LIVE_TAR" "$ID"
+if tar -tf "$LIVE_TAR" >"$RESULT_DIR/live-export-list.txt" 2>&1 && grep -q 'snapshot-before.txt' "$RESULT_DIR/live-export-list.txt"; then
+  member="$(grep 'snapshot-before.txt' "$RESULT_DIR/live-export-list.txt" | head -1)"
+  tar -xOf "$LIVE_TAR" "$member" >"$RESULT_DIR/live-export-value.txt" 2>&1 || true
+  check "export contains pre-freeze data" \
+    grep -qx 'before-export' "$RESULT_DIR/live-export-value.txt"
 else
   fail "export contains snapshot-before.txt"
 fi
 
-run post_export_health container exec "$ID" sh -c 'printf after-export >/snapshot-after.txt; cat /snapshot-before.txt /snapshot-after.txt' \
-  && pass "container remains writable after export" || fail "container remains writable after export"
+check "container remains writable after export" \
+  run_capture post_export_health container exec "$ID" sh -c 'printf after-export >/snapshot-after.txt; cat /snapshot-before.txt /snapshot-after.txt'
 
-SECOND_TAR="$OUT/second-export.tar"
-run second_export container export --output "$SECOND_TAR" "$ID" && pass "second live export" || fail "second live export"
-if tar -tf "$SECOND_TAR" >"$OUT/second-export-list.txt" 2>&1 && grep -q 'snapshot-after.txt' "$OUT/second-export-list.txt"; then
+SECOND_TAR="$RESULT_DIR/second-export.tar"
+check "second live export" \
+  run_capture second_export container export --output "$SECOND_TAR" "$ID"
+if tar -tf "$SECOND_TAR" >"$RESULT_DIR/second-export-list.txt" 2>&1 && grep -q 'snapshot-after.txt' "$RESULT_DIR/second-export-list.txt"; then
   pass "second export sees post-first-export writes"
 else
   fail "second export sees post-first-export writes"
@@ -114,19 +117,25 @@ fi
 # Force a caller-side export-output failure after RuntimeClient.snapshotDisk has
 # completed. The nonexistent parent makes the final archive move fail; the
 # container must already have been thawed before that move is attempted.
-run output_failure container export --output "$OUT/missing-parent/export.tar" "$ID"
-if [[ $? -ne 0 ]]; then pass "export output failure is reported"; else fail "export output failure is reported"; fi
-run after_failure_health container exec "$ID" sh -c 'echo snapshot-health-ok; test -f /snapshot-before.txt' \
-  && pass "container remains usable after failed export output" || fail "container remains usable after failed export output"
+if run_capture output_failure container export --output "$RESULT_DIR/missing-parent/export.tar" "$ID"; then
+  fail "export output failure is reported"
+else
+  pass "export output failure is reported"
+fi
+check "container remains usable after failed export output" \
+  run_capture after_failure_health container exec "$ID" sh -c 'echo snapshot-health-ok; test -f /snapshot-before.txt'
 
-container system logs --debug --last 5m >"$OUT/system-logs.txt" 2>&1 || true
-grep -E "$ID|snapshotDisk|filesystemOperation" "$OUT/system-logs.txt" \
-  >"$OUT/system-logs-relevant.txt" 2>/dev/null || true
+container system logs --debug --last 5m >"$RESULT_DIR/system-logs.txt" 2>&1 || true
+grep -E "$ID|snapshotDisk|filesystemOperation" "$RESULT_DIR/system-logs.txt" \
+  >"$RESULT_DIR/system-logs-relevant.txt" 2>/dev/null || true
 
-run stop container stop "$ID" && pass "container stopped" || fail "container stopped"
-run delete container delete "$ID" && pass "container deleted" || fail "container deleted"
-wait_cleanup && pass "snapshot runtime/helper cleanup" || fail "snapshot runtime/helper cleanup"
+check "container stopped" \
+  run_capture stop container stop "$ID"
+check "container deleted" \
+  run_capture delete container delete "$ID"
+check "snapshot runtime/helper cleanup" \
+  wait_for_runtime_cleanup "$ID" 10
 
-archive_results
+finish
 trap - EXIT INT TERM
 ((FAILURES==0))

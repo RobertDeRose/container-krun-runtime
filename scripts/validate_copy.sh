@@ -93,21 +93,10 @@ FIXTURES="$RESULT_DIR/fixtures"
 OUTPUTS="$RESULT_DIR/outputs"
 mkdir -p "$FIXTURES/tree/sub" "$OUTPUTS"
 
-FAILURES=0
+# shellcheck source=scripts/validation_common.sh
+source "$(dirname "${BASH_SOURCE[0]}")/validation_common.sh"
+STATE_TIMEOUT_SECONDS=15
 CONTAINER_CREATED=0
-
-log() {
-  printf '%s\n' "$*" | tee -a "$RESULT_DIR/progress.txt"
-}
-
-pass() {
-  printf 'PASS: %s\n' "$*" | tee -a "$RESULT_DIR/results.txt"
-}
-
-fail() {
-  printf 'FAIL: %s\n' "$*" | tee -a "$RESULT_DIR/results.txt" >&2
-  FAILURES=$((FAILURES + 1))
-}
 
 run_bounded() {
   local timeout_seconds="$1"
@@ -236,56 +225,6 @@ expect_failure_matching() {
   else
     fail "$name failed for an unexpected reason"
   fi
-}
-
-container_state() {
-  container inspect "$1" 2>/dev/null | python3 -c '
-import json, sys
-try:
-    items = json.load(sys.stdin)
-    print(items[0]["status"]["state"])
-except Exception:
-    raise SystemExit(1)
-' 2>/dev/null
-}
-
-wait_for_state() {
-  local id="$1"
-  local expected="$2"
-  local timeout_seconds="${3:-15}"
-  local deadline=$((SECONDS + timeout_seconds))
-  while ((SECONDS < deadline)); do
-    if [[ "$(container_state "$id" || true)" == "$expected" ]]; then
-      return 0
-    fi
-    sleep 0.1
-  done
-  return 1
-}
-
-wait_for_runtime_cleanup() {
-  local id="$1"
-  local timeout_seconds="${2:-15}"
-  local deadline=$((SECONDS + timeout_seconds))
-  while ((SECONDS < deadline)); do
-    if [[ "$RUNTIME" == "container-krun-runtime" ]]; then
-      if ! /bin/ps -axo command= | grep -F -- "$id" | grep -Eq 'container-krun-runtime|container-krun-vmm-helper'; then
-        return 0
-      fi
-    elif ! /bin/ps -axo command= | grep -F -- "$id" | grep -Fq -- "$RUNTIME"; then
-      return 0
-    fi
-    sleep 0.25
-  done
-  return 1
-}
-
-list_krun_runtime_dirs() {
-  local directory
-  for directory in /tmp/ckr-*; do
-    [[ -d "$directory" ]] || continue
-    printf '%s\n' "$directory"
-  done | sort
 }
 
 capture_diagnostics() {

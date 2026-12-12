@@ -12,6 +12,7 @@ LOADS = {"LC_LOAD_DYLIB", "LC_LOAD_WEAK_DYLIB", "LC_REEXPORT_DYLIB", "LC_LOAD_UP
 
 
 def parse_load_commands(text: str) -> tuple[list[str], list[str]]:
+    """Extracts dependent libraries and search paths from otool output."""
     libraries: list[str] = []
     rpaths: list[str] = []
     command = ""
@@ -35,10 +36,20 @@ def parse_load_commands(text: str) -> tuple[list[str], list[str]]:
 
 
 def trusted_system_library(name: str) -> bool:
+    """Checks for a system library path without parent-directory traversal."""
     return ".." not in PurePosixPath(name).parts and name.startswith(("/usr/lib/", "/System/Library/"))
 
 
 def normalize(path: Path) -> None:
+    """Rewrites Swift references and removes search paths before code signing.
+
+    Args:
+        path: Mach-O image to modify and audit in place.
+
+    Raises:
+        ValueError: The image contains an unexpected library or search path.
+        subprocess.CalledProcessError: A loader tool fails.
+    """
     libraries, rpaths = inspect(path)
     for library in sorted(set(libraries)):
         if re.fullmatch(r"@rpath/libswift[A-Za-z0-9_]+\.dylib", library):
@@ -54,11 +65,13 @@ def normalize(path: Path) -> None:
 
 
 def inspect(path: Path) -> tuple[list[str], list[str]]:
+    """Reads dependencies and run paths from a Mach-O image."""
     result = subprocess.run(["/usr/bin/otool", "-l", str(path)], check=True, text=True, capture_output=True)
     return parse_load_commands(result.stdout)
 
 
 def audit(path: Path) -> None:
+    """Raises ValueError for a non-system dependency or remaining run path."""
     libraries, rpaths = inspect(path)
     if rpaths:
         raise ValueError(f"privileged image has LC_RPATH entries: {rpaths}")
@@ -68,6 +81,7 @@ def audit(path: Path) -> None:
 
 
 def main() -> None:
+    """Audits the requested images and optionally normalizes them first."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--normalize", action="store_true", help="rewrite system Swift references and remove rpaths before signing")
     parser.add_argument("images", nargs="+", type=Path)
@@ -79,7 +93,7 @@ def main() -> None:
 
 
 def check_privileged_path(path: Path, *, allow_missing: bool = False) -> None:
-    """Reject symlinks, non-root ownership, writable modes, and ACL allow grants."""
+    """Rejects symlinks, non-root owners, writable modes and ACL grants."""
     import os
     import stat
 

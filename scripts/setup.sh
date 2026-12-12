@@ -4,6 +4,7 @@
 #
 #   container-krun-runtime-setup [--prefix <install-root>] [--no-network]
 #   container-krun-runtime-setup --uninstall [--prefix <install-root>]
+#   container-krun-runtime-setup --print-prefix [--prefix <install-root>]
 #
 # Registering the plugin needs no privileges when container's install root is
 # writable (Homebrew, mise). Networking needs a root-owned copy of the VMM
@@ -14,19 +15,39 @@ name="container-krun-runtime"
 trusted="/Library/PrivilegedHelperTools/com.github.robertderose.$name"
 sudoers="/private/etc/sudoers.d/$name-native-vmnet"
 
-usage() { sed -n '5,6s/^#   //p' "${BASH_SOURCE[0]}" >&2; exit 2; }
-prefix=""
+usage() { sed -n '5,7s/^#   //p' "${BASH_SOURCE[0]}" >&2; exit 2; }
+prefix="${INSTALL_ROOT:-}"
+print_prefix=false
 network=true
 uninstall=false
 while (($#)); do
   case "$1" in
-    --prefix) [[ $# -ge 2 && "$2" == /* ]] || { echo "--prefix needs an absolute install root" >&2; exit 2; }; prefix="${2%/}"; shift 2;;
+    --prefix) [[ $# -ge 2 && "$2" == /* && "$2" != / ]] || { echo "--prefix needs an absolute install root" >&2; exit 2; }; prefix="${2%/}"; shift 2;;
+    --print-prefix) print_prefix=true; shift;;
     --no-network) network=false; shift;;
     --uninstall) uninstall=true; shift;;
     -h|--help) usage;;
     *) echo "unknown argument: $1" >&2; usage;;
   esac
 done
+
+if [[ -z "$prefix" ]]; then
+  container="$(command -v container || true)"
+  [[ -n "$container" ]] || { echo "container is not on PATH; install it first or pass --prefix" >&2; exit 1; }
+  container="$(/bin/realpath "$container")"
+  # A mise shim resolves to mise itself.
+  if [[ "$(basename "$container")" != container ]] && command -v mise >/dev/null; then
+    container="$(/bin/realpath "$(mise which container)")"
+  fi
+  # Apple Container's Unix installation layout is <install-root>/bin/container.
+  [[ "$(basename "$(dirname "$container")")" == bin ]] || { echo "cannot derive container's install root from $container; pass --prefix" >&2; exit 1; }
+  prefix="$(dirname "$(dirname "$container")")"
+fi
+[[ "$prefix" == /* ]] || { echo "Use an absolute install root" >&2; exit 2; }
+if [[ "$print_prefix" == true ]]; then
+  printf '%s\n' "$prefix"
+  exit 0
+fi
 
 [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]] || { echo "$name requires an Apple Silicon Mac" >&2; exit 1; }
 macos_version="$(sw_vers -productVersion)"
@@ -35,25 +56,6 @@ macos_version="$(sw_vers -productVersion)"
 user="$(id -un)"
 case "$user" in ''|*[!A-Za-z0-9._-]*) echo "unsupported sudoers user name: $user" >&2; exit 1;; esac
 
-# Homebrew and mise put a symlink to this script on PATH; the package is the
-# directory above the real file.
-package="$(cd "$(dirname "$(/bin/realpath "${BASH_SOURCE[0]}")")/.." && pwd -P)"
-[[ -f "$package/.$name" && -x "$package/bin/$name" && -x "$package/bin/container-krun-vmm-helper" && -f "$package/lib/libkrun.dylib" ]] || {
-  echo "setup must run from an extracted $name package; $package is not one" >&2; exit 1;
-}
-
-if [[ -z "$prefix" ]]; then
-  container="$(command -v container || true)"
-  [[ -n "$container" ]] || { echo "container is not on PATH; install it first or pass --prefix" >&2; exit 1; }
-  container="$(/bin/realpath "$container")"
-  # A mise shim resolves to mise itself; ask mise for the real executable.
-  if [[ "$(basename "$container")" != container ]] && command -v mise >/dev/null; then
-    container="$(/bin/realpath "$(mise which container)")"
-  fi
-  # Apple Container's Unix installation layout is <install-root>/bin/container.
-  [[ "$(basename "$(dirname "$container")")" == bin ]] || { echo "cannot derive container's install root from $container; pass --prefix" >&2; exit 1; }
-  prefix="$(dirname "$(dirname "$container")")"
-fi
 destination="$prefix/libexec/container-plugins/$name"
 parent="$(dirname "$destination")"
 
@@ -94,7 +96,10 @@ check_privileged_path() {
 }
 
 if [[ "$uninstall" == true ]]; then
-  [[ -e "$destination" ]] && as_owner rm -rf -- "$destination" && echo "Removed $destination"
+  if [[ -e "$destination" ]]; then
+    as_owner rm -rf -- "$destination"
+    echo "Removed $destination"
+  fi
   if [[ -e "$sudoers" || -e "$trusted" ]]; then
     /usr/bin/sudo /bin/rm -f "$sudoers"
     /usr/bin/sudo /bin/rm -rf "$trusted"
@@ -102,6 +107,13 @@ if [[ "$uninstall" == true ]]; then
   fi
   exit 0
 fi
+
+# Homebrew and mise put a symlink to this script on PATH; the package is the
+# directory above the real file.
+package="$(cd "$(dirname "$(/bin/realpath "${BASH_SOURCE[0]}")")/.." && pwd -P)"
+[[ -f "$package/.$name" && -x "$package/bin/$name" && -x "$package/bin/container-krun-vmm-helper" && -f "$package/lib/libkrun.dylib" ]] || {
+  echo "setup must run from an extracted $name package; $package is not one" >&2; exit 1;
+}
 
 # Register the plugin: a copy of this package, so an upgrade of either tool
 # never leaves container running half of one version.

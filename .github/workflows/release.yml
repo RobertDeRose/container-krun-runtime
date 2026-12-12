@@ -45,7 +45,7 @@ jobs:
       # Rust builds libkrun; Cocogitto picks the version.
       - name: Install release tooling
         run: |
-          mise install --locked rust cocogitto
+          mise install --locked rust cocogitto python
           brew install llvm lld xz
       - name: Check toolchain
         run: swift --version

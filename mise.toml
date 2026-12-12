@@ -1,6 +1,7 @@
 min_version = "2026.9.3"
 
 [tools]
+python = "3.13.18"
 rust = { version = "1.98.1", profile = "minimal" }
 # Release automation; see cog.toml and scripts/release.sh.
 cocogitto = "7.0.0"
@@ -13,11 +14,6 @@ LIBKRUN_FEATURES = "BLK=1 NET=1"
 
 [tasks.build]
 description = "Build the runtime in debug mode"
-sources = ["Package.swift", "Package.resolved", "Sources/**/*.swift"]
-outputs = [
-  ".build/debug/container-krun-runtime",
-  ".build/debug/container-krun-vmm-helper",
-]
 run = "swift build --force-resolved-versions"
 
 [tasks.libkrun]
@@ -26,11 +22,6 @@ run = "scripts/build_native_libkrun.sh"
 
 [tasks."release:build"]
 description = "Build the arm64 runtime release binaries"
-sources = ["Package.swift", "Package.resolved", "Sources/**/*.swift"]
-outputs = [
-  ".build/release/container-krun-runtime",
-  ".build/release/container-krun-vmm-helper",
-]
 run = "swift build --force-resolved-versions -c release --arch arm64"
 
 [tasks.sign]
@@ -81,20 +72,8 @@ description = "Build/install the patched native-vmnet dependency"
 depends = ["install"]
 
 [tasks.uninstall]
-description = "Remove the installed runtime plugin"
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-
-install_root="${INSTALL_ROOT:-$(python3 "$MISE_PROJECT_ROOT/scripts/install_root.py" 2>/dev/null || true)}"
-[[ -n "$install_root" ]] || {
-  echo "Unable to derive INSTALL_ROOT; pass INSTALL_ROOT=/path/to/container prefix" >&2
-  exit 1
-}
-rm -rf "$install_root/libexec/container-plugins/container-krun-runtime"
-sudo rm -f /etc/sudoers.d/container-krun-runtime-native-vmnet
-sudo rm -rf /Library/PrivilegedHelperTools/com.github.robertderose.container-krun-runtime
-'''
+description = "Remove the installed runtime plugin and network helper"
+run = "scripts/setup.sh --uninstall"
 
 [tasks."profile:hvf-startup"]
 description = "Capture a Time Profiler trace around one krun startup"
@@ -134,16 +113,19 @@ run = '''
 #!/usr/bin/env bash
 set -euo pipefail
 
-for command in container swift git cargo rustc brew make xzcat otool codesign shasum; do
+for command in python3 container swift git cargo rustc brew make xzcat otool codesign shasum; do
   command -v "$command" >/dev/null || { echo "$command not found" >&2; exit 1; }
 done
+
+python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else "Python 3.11+ required")'
+echo "python=$(python3 --version)"
 
 llvm_prefix="${LLVM_PREFIX:-$(brew --prefix llvm 2>/dev/null || true)}"
 lld_prefix="${LLD_PREFIX:-$(brew --prefix lld 2>/dev/null || true)}"
 [[ -r "$llvm_prefix/lib/libclang.dylib" ]] || { echo "Homebrew llvm not found" >&2; exit 1; }
 [[ -x "$lld_prefix/bin/ld.lld" ]] || { echo "Homebrew lld not found" >&2; exit 1; }
 
-install_root="${INSTALL_ROOT:-$(python3 "$MISE_PROJECT_ROOT/scripts/install_root.py" 2>/dev/null || true)}"
+install_root="$("$MISE_PROJECT_ROOT/scripts/setup.sh" --print-prefix)"
 plugin_dir="$install_root/libexec/container-plugins/container-krun-runtime"
 libkrun_source="$MISE_PROJECT_ROOT/.build-deps/libkrun"
 libkrun_dylib="$libkrun_source/target/release/libkrun.{{vars.LIBKRUN_VERSION}}.dylib"

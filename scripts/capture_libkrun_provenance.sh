@@ -17,7 +17,7 @@ for command in otool python3 shasum; do
   }
 done
 
-install_root="${INSTALL_ROOT:-$(python3 "$PROJECT_ROOT/scripts/install_root.py" 2>/dev/null || true)}"
+install_root="${INSTALL_ROOT:-$("$PROJECT_ROOT/scripts/setup.sh" --print-prefix 2>/dev/null || true)}"
 [[ -n "$install_root" ]] || {
   echo "unable to derive Apple Container installation root" >&2
   exit 1

@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import native_vmnet_acceptance as acceptance
@@ -51,6 +52,7 @@ class NativeTraceManyTests(unittest.TestCase):
         lines = trace_two().splitlines()
         interface_1 = lines[4]
         variants = [
+            '\n'.join(lines[:3] + [lines[4], lines[3]] + lines[5:]),
             '\n'.join(lines[:4] + lines[5:]),
             trace_two() + interface_1 + '\n',
             '\n'.join(lines[:3] + [lines[5], lines[3], lines[4]] + lines[6:]),
@@ -210,7 +212,7 @@ class BlockedPhaseTests(unittest.TestCase):
 class LocalNetworkPrivacyTests(unittest.TestCase):
     def test_runtime_triggers_local_network_privacy_before_forwarders(self) -> None:
         root = Path(acceptance.__file__).resolve().parents[1]
-        runtime = (root / 'Sources/KrunRuntimeCore/KrunRuntimeService.swift').read_text()
+        runtime = (root / 'Sources/KrunRuntimeCore/KrunNetworkResources.swift').read_text()
         trigger = runtime.index('KrunLocalNetworkPrivacy.trigger()')
         forwarder = runtime.index('TCPForwarder(', trigger)
         self.assertLess(trigger, forwarder)
@@ -235,13 +237,58 @@ class AcceptanceShapeTests(unittest.TestCase):
                 acceptance.container_attachments(bad)
 
     def test_regression_set_does_not_call_superseded_helper_specific_network_scripts(self) -> None:
-        source = Path(acceptance.__file__).read_text()
-        for path in ('validate_networking.sh', 'validate_multiple_networks.sh', 'validate_port_forwarding.sh'):
-            self.assertNotIn(f"('network-regression', ['scripts/{path}'", source)
-        for path in ('validate_runtime_regression.sh', 'validate_init.sh', 'validate_copy.sh',
-                     'validate_volumes.sh', 'validate_unix_sockets.sh', 'validate_virtiofs.sh',
-                     'validate_logs_clean.sh', 'validate_snapshot.sh', 'validate_fail_closed.sh'):
-            self.assertIn(path, source)
+        run = Mock(directory=Path('.'))
+        with patch.object(acceptance.native, 'run_command', return_value=acceptance.native.Result(0, '')) as command:
+            acceptance.run_regressions(Mock(regression_timeout=1), run)
+        self.assertCountEqual(
+            [Path(call.args[0][0]).name for call in command.call_args_list],
+            [f'validate_{name}.sh' for name in ('runtime_regression', 'init', 'copy', 'volumes',
+                                               'unix_sockets', 'virtiofs', 'logs_clean', 'snapshot', 'fail_closed')],
+        )
+
+
+class CleanupTests(unittest.TestCase):
+    def test_unrelated_failure_or_timeout_is_not_a_rejection(self):
+        for result in (acceptance.native.Result(124, 'reserved', True),
+                       acceptance.native.Result(1, 'command failed'),
+                       acceptance.native.Result(0, 'reserved')):
+            with self.assertRaises(RuntimeError):
+                acceptance.require_rejection(result, 'reserved')
+
+    def test_close_reports_cleanup_failures_and_attempts_all_resources(self):
+        with tempfile.TemporaryDirectory() as directory:
+            acc = acceptance.Acceptance.__new__(acceptance.Acceptance)
+            acc.run = acceptance.native.Run(Path(directory), 1)
+            acc.observer = Mock()
+            acc.created_containers = {'first', 'second'}
+            acc.created_networks = {'network'}
+            with patch.object(acceptance.native, 'run_command',
+                              return_value=acceptance.native.Result(124, '', True)) as command:
+                with patch('builtins.print'):
+                    acc.close()
+            self.assertEqual(command.call_count, 3)
+            self.assertEqual(acc.created_containers, {'first', 'second'})
+            self.assertEqual(acc.created_networks, {'network'})
+            self.assertIn('FAIL: all acceptance resources removed', acc.run.results)
+            acc.observer.close.assert_called_once()
+
+    def test_force_delete_only_forgets_confirmed_absence(self):
+        acc = acceptance.Acceptance.__new__(acceptance.Acceptance)
+        acc.run = Mock(directory=Path('.'))
+        result = acceptance.native.Result
+        absent = result(1, 'Error: container not found: example\n')
+        timeout = result(124, '', True)
+        for delete, inspect in [(timeout, timeout), (timeout, absent), (result(0, ''), timeout),
+                                (result(1, 'failed'), absent), (result(0, ''), result(1, 'service unavailable')),
+                                (result(0, ''), result(1, 'container not found: example-other'))]:
+            acc.created_containers = {'example'}
+            with patch.object(acceptance.native, 'run_command', side_effect=[delete, inspect]):
+                with self.assertRaises(RuntimeError):
+                    acc.force_delete('example', 'test')
+            self.assertEqual(acc.created_containers, {'example'})
+        with patch.object(acceptance.native, 'run_command', side_effect=[result(0, ''), absent]):
+            acc.force_delete('example', 'test')
+        self.assertEqual(acc.created_containers, set())
 
 
 if __name__ == '__main__':
