@@ -27,9 +27,9 @@ What the runtime supports:
 | signal / stop / wait | yes |
 | container statistics | yes |
 | automatic free-page reporting | yes, provided by libkrun + Apple kernel |
-| Networking | yes, managed default `allocationOnly` network plus explicit compatible attachments |
+| Networking | yes, up to 16 native `allocationOnly` attachments |
 | Published TCP/UDP ports | yes, through Apple `SocketForwarder` on the first attachment |
-| Apple named/anonymous volumes | yes, libkrun virtio-blk |
+| Apple named/anonymous volumes | yes, up to 24 unique ext4 volume disks |
 | Host bind/virtiofs mounts | yes, libkrun virtio-fs with read-write/read-only support |
 | Published Unix sockets | yes, fixed libkrun vsock mappings + vminitd relay |
 | Arbitrary runtime `dial(port)` | yes, dynamic host-to-guest libkrun vsock |
@@ -42,7 +42,8 @@ What the runtime supports:
 | SSH agent forwarding | yes, reverse fixed-vsock relay from host `SSH_AUTH_SOCK` |
 | `--init` | yes, guest vminitd mounted as the minimal container init |
 
-Remaining unsupported features fail with `ContainerizationError(.unsupported)` rather than silently degrading. Rosetta is intentionally deferred; users requiring x86_64 emulation should use Apple's official runtime.
+Direct block-device mounts and non-ext4 volumes are unsupported. Apple owns the volume
+images. Multiple destinations for one volume share a disk and keep independent write permissions.
 
 Host bind mounts use libkrun's native virtio-fs backend. Each share is attached as an independent virtio-fs device, mounted at a VM-global staging path, and bind-mounted into the requested container destination. Read-only shares are enforced both by the libkrun device and the container bind mount. libkrun's macOS passthrough backend is not, by itself, a hard confinement boundary against a malicious guest kernel; host shares therefore assume the stock Apple Container guest kernel and vminitd are trusted. Do not expose host directories to an untrusted custom guest kernel when host-filesystem isolation is a security requirement.
 
@@ -63,7 +64,11 @@ unprivileged. Native failures never fall back to external `vmnet-helper`.
 
 Install the package with Homebrew or mise, then run `container-krun-runtime-setup`. Setup copies the
 runtime into the plugin directory of the `container` on your `PATH` and installs the network helper,
-asking for sudo for that part only. Pass `--no-network` to skip the helper.
+requesting sudo for the helper and for any root-owned plugin directory. Pass `--no-network`
+to skip the helper. This still requires write access to the plugin directory.
+
+**Restarting Apple Container interrupts running containers.** Finish other workloads before
+running the restart commands below.
 
 ### Homebrew
 
@@ -109,15 +114,20 @@ container-krun-runtime-setup --uninstall
 
 ### From source
 
-Building needs Xcode with Swift 6.2+, mise 2026.9.3+, and Homebrew `llvm`, `lld`, and `xz`.
-`mise run native:install` fetches the libkrun fork at the commit pinned in `mise.toml`, builds it and the
-runtime, stages the same package a release ships, and runs its setup:
+Use Xcode with Swift 6.2+ and the macOS 26+ SDK, mise 2026.9.3+, and Homebrew.
+The source scripts and checks need Python 3.11+. mise pins Python and Rust.
+`scripts/fetch_libkrun.sh` populates `.build-deps/libkrun` at the configured pin.
+`native:install` builds the existing checkout, stages the release package and runs setup.
+It leaves the service restart to you.
 
 ```bash
 brew install llvm lld xz
 mise install
-scripts/fetch_libkrun.sh
+mise exec -- scripts/fetch_libkrun.sh
+mise run doctor
 mise run native:install
+# Interrupts running containers.
+container system stop && container system start
 ```
 
 The build, release, and test tasks use `--force-resolved-versions` to enforce the committed `Package.resolved`,
@@ -126,8 +136,8 @@ For an intentional dependency change, resolve or update dependencies separately,
 `Package.resolved`, then rerun validation. Do not delete the lockfile to clear build warnings.
 
 `mise run native:install` (also available as `mise run install`) derives the Apple Container installation root
-from the resolved `container` executable. mise pins Rust 1.98.1 for the libkrun build. Override the installation
-root when necessary:
+from the resolved `container` executable, including a mise shim. Check the selected prefix with
+`scripts/setup.sh --print-prefix`. To override it, set `INSTALL_ROOT` or use setup's `--prefix` option.
 
 ```bash
 INSTALL_ROOT=/path/to/container/install/root mise run install
@@ -175,7 +185,7 @@ container run --rm \
   alpine:3.20 sh -c 'echo pid=$$; sleep 1'
 ```
 
-Networking works without any setup. When Apple Container requests its built-in `default` network,
+After network helper setup, network selection is automatic. When Apple Container requests its built-in `default` network,
 `container-krun-runtime` uses it directly when it is already a compatible `allocationOnly` network. On macOS 26,
 where Apple's built-in default uses the incompatible `reserved` variant, the runtime creates and uses a managed `krun`
 network instead. The managed network is a `container-network-vmnet` NAT network with `variant=allocationOnly`; subnet
@@ -189,7 +199,8 @@ container run --rm \
 
 Explicit networks are still honored. They must already exist and use `container-network-vmnet`, NAT mode, and
 `variant=allocationOnly`; incompatible networks fail before allocation with an actionable error. Additional
-compatible networks become `eth1`, `eth2`, ... while `eth0` remains primary:
+compatible networks become `eth1`, `eth2`, and so on. The first interface remains primary.
+Choose an unused subnet for the explicit network below if `192.168.220.0/24` overlaps an existing network.
 
 ```bash
 container network create \
@@ -199,7 +210,7 @@ container network create \
 
 container run --rm \
   --runtime container-krun-runtime \
-  --network krun \
+  --network default \
   --network krun-secondary \
   alpine:3.20 ip route
 ```
@@ -233,8 +244,6 @@ container run --rm \
   your-image ssh-add -l
 ```
 
-Choose a different private subnet if `192.168.200.0/24` overlaps an existing Apple Container network.
-
 Apple named and anonymous volumes are attached as libkrun virtio-blk devices while Apple Container remains authoritative for volume creation, ownership, and deletion:
 
 ```bash
@@ -262,20 +271,17 @@ does not install itself that way.
 
 ## Design constraints
 
-The runtime is one plugin process per Apple Container sandbox. It starts one child `container-krun-vmm-helper` process that owns libkrun and the Hypervisor.framework entitlement.
+Each sandbox has one runtime plugin and a separate Interactive launchd job running
+`container-krun-vmm-helper`. The helper owns libkrun and the Hypervisor.framework entitlement.
 
-libkrun's vsock mappings are configured before VM start. The runtime currently reserves:
+The VM reserves port `1024` for vminitd, 96 stdio streams (32 processes using all three streams),
+eight simultaneous copy channels and one mapping per published socket or active SSH relay.
+Copy operations use the most specific mount. Copy-in respects a read-only root and the final
+mount's permissions. A writable child mount remains writable. Copy and socket access to files
+hidden by tmpfs is unsupported.
 
-- guest port `1024` for the host-to-guest vminitd control channel;
-- 96 guest-to-host ports beginning at `0x10000000` for process stdio;
-- 8 guest-to-host ports immediately after the stdio range for copy transfers;
-- one fixed mapping per configured published Unix socket or active SSH-agent relay, beginning after the copy range.
-
-The stdio pool supports 32 simultaneously connected processes when all three stdio streams are present. Ports are returned to the pool when a process is cleaned up.
-
-Apple's network plugin remains authoritative for attachment allocation/IPAM. A request for Apple Container's built-in `default` network uses that resource directly when it is compatible; on macOS 26 the incompatible `reserved` default is resolved to the runtime-managed `krun` `allocationOnly` network, which is created through Apple Container's public network API when missing. Explicit network names are preserved and must be compatible (`container-network-vmnet`, NAT, `variant=allocationOnly`). The Apple-assigned address and MTU are configured on `eth0`, `eth1`, ... in request order. `eth0` remains authoritative for the default route, fallback DNS, hostname identity, and published TCP/UDP forwarding.
-
-See [docs/design.md](docs/design.md) for the lifecycle and rationale.
+See the [runtime design](docs/design.md), [native networking guide](docs/native-vmnet.md)
+and [validation procedures](docs/validation.md).
 
 ## Website
 
