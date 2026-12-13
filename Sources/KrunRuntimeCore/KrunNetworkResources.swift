@@ -46,9 +46,10 @@ struct KrunNetworkResources: Sendable {
     do {
       for publishedPort in publishedPorts {
         for offset in 0..<publishedPort.count {
+          let hostPort = publishedPort.hostPort + offset
           let proxyAddress = try SocketAddress(
             ipAddress: publishedPort.hostAddress.description,
-            port: Int(publishedPort.hostPort + offset)
+            port: Int(hostPort)
           )
           let containerIPAddress: String
           switch publishedPort.hostAddress {
@@ -94,23 +95,34 @@ struct KrunNetworkResources: Sendable {
             )
           }
 
-          do {
-            forwarders.append(try await forwarder.run().get())
-          } catch let error as IOError where error.errnoCode == EACCES {
-            if let port = proxyAddress.port, port < 1024 {
-              throw ContainerizationError(
-                .invalidArgument,
-                message: "permission denied while binding host port \(port); ports below 1024 require root privileges"
-              )
-            }
-            throw error
-          }
+          let result = try await Self.bind(forwarder, port: hostPort, after: forwarders.last)
+          forwarders.append(result)
         }
       }
       self.forwarders = forwarders
     } catch {
       await closeSocketForwarders(forwarders)
       throw error
+    }
+  }
+
+  /// Reports the failed bind and the last listener confirmed by the kernel.
+  static func bind(
+    _ forwarder: any SocketForwarder, port: UInt16, after previous: SocketForwarderResult?
+  ) async throws -> SocketForwarderResult {
+    do {
+      return try await forwarder.run().get()
+    } catch let error as IOError where error.errnoCode == EADDRINUSE {
+      var message = "address already in use on host port \(port)"
+      if let bound = previous?.proxyAddress?.port {
+        message += " after binding host port \(bound)"
+      }
+      throw ContainerizationError(.internalError, message: message, cause: error)
+    } catch let error as IOError where error.errnoCode == EACCES && port < 1024 {
+      throw ContainerizationError(
+        .invalidArgument,
+        message: "permission denied while binding host port \(port); ports below 1024 require root privileges"
+      )
     }
   }
 

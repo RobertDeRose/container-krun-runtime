@@ -564,6 +564,12 @@ def record_blocked(run: native.Run, name: str, detail: str) -> None:
     (run.directory / 'results.txt').write_text('\n'.join(run.results) + '\n')
 
 
+def require_partial_bind_failure(result: native.Result, first_port: int, occupied: int) -> None:
+    """Requires a collision on the reserved port after the first listener bound."""
+    require_rejection(result, rf'\baddress already in use on host port {occupied} '
+                              rf'after binding host port {first_port}\b')
+
+
 def port_phase(acc: Acceptance) -> None:
     """Exercises TCP and UDP publication, collision rollback and port reuse."""
     run = acc.run
@@ -632,7 +638,7 @@ def port_phase(acc: Acceptance) -> None:
              '--publish', f'127.0.0.1:{occupied}:8083/tcp',
              acc.args.image, *native.guest_keepalive_command()],
             run.directory / 'port-partial-run.txt', acc.args.boot_timeout)
-        require_rejection(result, r'address already in use|EADDRINUSE|errno(?:Code)?[=: ]+48\b')
+        require_partial_bind_failure(result, first_port, occupied)
         require(wait_helper_job_unloaded(fail_id), 'port collision left a helper job')
         require(bindable(socket.SOCK_STREAM, first_port), 'partial forwarder was not released')
         run.record('partial published-port bootstrap rejected', True)

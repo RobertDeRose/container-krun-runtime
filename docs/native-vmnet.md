@@ -110,8 +110,10 @@ The default test networks span `10.250.40.0/24` through `10.250.42.0/24`.
 Override `--subnet-a`, `--subnet-b` and `--subnet-bad` if those ranges are in use.
 
 Before forced deletion, the collector requires the intended failure diagnostic
-and an unloaded job. A bind collision must also release the first port. After
-forced deletion, cleanup checks both the CLI record and the launchd job again.
+and an unloaded job. The port test requires the runtime to identify the first
+bound listener and the reserved port that rejected the second bind. It then
+checks that the first port is free. After forced deletion, cleanup checks both
+the CLI record and the launchd job again.
 Timeouts and unconfirmed cleanup fail the run. Full acceptance includes the
 [runtime collectors](validation.md#runtime-collectors). Use `--skip-regression`
 only for focused diagnosis.

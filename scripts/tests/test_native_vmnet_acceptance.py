@@ -164,6 +164,24 @@ class EchoHelperTests(unittest.TestCase):
         self.assertGreater(diagnostics, published)
 
 
+class PortCollisionTests(unittest.TestCase):
+    def test_only_second_bind_collision_proves_partial_startup(self):
+        result = acceptance.native.Result
+        message = 'address already in use on host port 9080 after binding host port 8070'
+        acceptance.require_partial_bind_failure(result(1, message), 8070, 9080)
+        for failure in (
+            result(1, 'Address already in use (errno: 48)'),
+            result(1, 'address already in use on host port 8070'),
+            result(1, 'address already in use on host port 9080'),
+            result(1, message.replace('9080', '9081')),
+            result(1, message.replace('8070', '8071')),
+            result(124, message, True),
+            result(0, message),
+        ):
+            with self.subTest(failure=failure), self.assertRaises(RuntimeError):
+                acceptance.require_partial_bind_failure(failure, 8070, 9080)
+
+
 class PortPrivacyDiagnosisTests(unittest.TestCase):
     def test_errno_65_backend_failure_is_identified_as_local_network_privacy(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
