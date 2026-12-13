@@ -236,6 +236,21 @@ class AcceptanceShapeTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(RuntimeError):
                 acceptance.container_attachments(bad)
 
+    def test_explicit_networks_require_saved_and_live_ids_in_order(self):
+        def inspected(saved, live):
+            return [{'configuration': {'networks': [{'network': name} for name in saved]},
+                     'status': {'networks': [{'network': name} for name in live]}}]
+
+        for expected in (['a'], ['a', 'b']):
+            live = acceptance.explicit_attachments(inspected(expected, expected), expected)
+            self.assertEqual([item['network'] for item in live], expected)
+            for actual in (['b'], ['b', 'a'], ['a', 'b', 'c']):
+                with self.subTest(expected=expected, actual=actual):
+                    with self.assertRaisesRegex(RuntimeError, 'live network'):
+                        acceptance.explicit_attachments(inspected(expected, actual), expected)
+                    with self.assertRaisesRegex(RuntimeError, 'saved network'):
+                        acceptance.explicit_attachments(inspected(actual, expected), expected)
+
     def test_regression_set_does_not_call_superseded_helper_specific_network_scripts(self) -> None:
         run = Mock(directory=Path('.'))
         with patch.object(acceptance.native, 'run_command', return_value=acceptance.native.Result(0, '')) as command:

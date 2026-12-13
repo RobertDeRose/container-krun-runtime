@@ -55,6 +55,17 @@ def container_attachments(inspect: Any) -> list[dict[str, Any]]:
     return attachments
 
 
+def explicit_attachments(inspect: Any, expected: list[str]) -> list[dict[str, Any]]:
+    """Checks explicit network IDs in both the saved request and live NIC order."""
+    attachments = container_attachments(inspect)
+    configured = inspect[0]['configuration']['networks']
+    require([item['network'] for item in configured] == expected,
+            f'saved network selection differs from {expected}')
+    require([item['network'] for item in attachments] == expected,
+            f'live network attachments differ from {expected}')
+    return attachments
+
+
 def has_connected_route(routes: str, network: ipaddress.IPv4Network, device: str) -> bool:
     """Checks for an on-link route to the subnet through the requested NIC."""
     expected = str(network)
@@ -452,11 +463,8 @@ def multi_nic_phase(acc: Acceptance) -> None:
     net_a = acc.create_network('a', acc.args.subnet_a)
     net_b = acc.create_network('b', acc.args.subnet_b)
     evidence = acc.start('multinic', [net_a, net_b])
-    attachments = container_attachments(evidence.inspect)
-    require(
-        len(attachments) == 2 and len(evidence.config['networks']) == 2,
-        'multi-NIC container did not get two attachments',
-    )
+    attachments = explicit_attachments(evidence.inspect, [net_a, net_b])
+    require(len(evidence.config['networks']) == 2, 'multi-NIC helper did not configure two interfaces')
     expected = [ipaddress.IPv4Network(acc.args.subnet_a), ipaddress.IPv4Network(acc.args.subnet_b)]
     addresses: list[ipaddress.IPv4Interface] = []
     for index, network in enumerate(expected):
@@ -500,9 +508,7 @@ def multi_nic_phase(acc: Acceptance) -> None:
         run.record(f'{suffix} startup rejected', True)
         acc.force_delete(bad_id, suffix)
     recovery = acc.start('multinic-recovery', [net_a])
-    configured = recovery.inspect[0]['configuration']['networks']
-    require([item['network'] for item in configured] == [net_a],
-            'explicit compatible network selection was not preserved')
+    explicit_attachments(recovery.inspect, [net_a])
     acc.stop_delete(recovery, 'multinic-recovery')
     acc.delete_network(bad, 'reserved')
     acc.delete_network(net_a, 'a')

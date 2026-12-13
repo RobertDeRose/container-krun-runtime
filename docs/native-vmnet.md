@@ -103,7 +103,9 @@ cause a failure. Check the archived command and output.
 `scripts/validate_native_vmnet_acceptance.sh` checks concurrent VMs on one
 network, two NICs, explicit selection, reserved-network rejection, TCP and UDP
 publication, partial startup rollback and recovery after killing a test VMM.
-The helper must run as an Interactive job and unload on normal and abnormal exit.
+For explicitly named networks, both the saved request and live attachments
+must match the requested IDs in order, including after recovery. The helper
+must run as an Interactive job and unload on normal and abnormal exit.
 The default test networks span `10.250.40.0/24` through `10.250.42.0/24`.
 Override `--subnet-a`, `--subnet-b` and `--subnet-bad` if those ranges are in use.
 
