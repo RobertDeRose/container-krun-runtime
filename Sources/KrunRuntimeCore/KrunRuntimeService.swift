@@ -41,6 +41,8 @@ public actor KrunRuntimeService {
   private var processes: [String: ProcessRecord] = [:]
   private var stopTask: Task<Void, Error>?
   private var retryStopOnMonitor = false
+  private var initWaitFinished = false
+  private var stopTimer: Task<Void, Error>?
   private var network: KrunNetworkResources?
   private var lifecycleStartedAt: ContinuousClock.Instant?
 
@@ -152,6 +154,7 @@ public actor KrunRuntimeService {
   func registerContainer(_ config: ContainerConfiguration, stdio: [FileHandle?]) {
     self.config = config
     retryStopOnMonitor = false
+    initWaitFinished = false
     processes = [config.id: .registered(config.initProcess, stdio)]
     state = .booted
   }
@@ -317,11 +320,16 @@ public actor KrunRuntimeService {
       let result: Result<ExitStatus, Error>
       do {
         let status = try await agent.waitProcess(id: id, containerID: containerID, timeoutInSeconds: nil)
-        await io.waitForOutput()
         result = .success(status)
       } catch {
         result = .failure(error)
       }
+      if isInit {
+        // The grace period ends at guest exit, before output drains.
+        initWaitFinished = true
+        stopTimer?.cancel()
+      }
+      if case .success = result { await io.waitForOutput() }
       if !isInit && !Task.isCancelled {
         try? await agent.deleteProcess(id: id, containerID: containerID)
       }
@@ -539,9 +547,12 @@ public actor KrunRuntimeService {
   func stopGuest(_ request: KrunStopRequest, id: String, agent: any KrunProcessAgent) async throws {
     if case .starting(let start) = processes[id] { _ = await start.result }
     guard case .running(let monitor, let wait) = processes[id] else { return }
-    let primary = retryStopOnMonitor ? monitor : agent
     do {
-      try await request.send(to: primary, id: id)
+      if retryStopOnMonitor {
+        try await retryStop(request, id: id, monitor: monitor)
+      } else {
+        try await request.send(to: agent, id: id)
+      }
     } catch let stopError {
       // A broken controller connection says nothing about the separate init
       // connection. Probe the other channel first and retry on a live one.
@@ -563,6 +574,21 @@ public actor KrunRuntimeService {
       throw stopError
     }
     _ = try await wait.value
+  }
+
+  private func retryStop(_ request: KrunStopRequest, id: String, monitor: any KrunProcessAgent) async throws {
+    // The original wait can close this connection before signalProcess returns.
+    // Reuse that wait and enforce the grace period locally instead of issuing another RPC.
+    guard !initWaitFinished else { return }
+    try await monitor.signalProcess(id: id, containerID: id, signal: request.signal)
+    guard !initWaitFinished else { return }
+    let timer = Task { try await Task.sleep(for: .seconds(request.timeout)) }
+    stopTimer = timer
+    defer { stopTimer = nil }
+    _ = await timer.result
+    if !initWaitFinished {
+      try await monitor.signalProcess(id: id, containerID: id, signal: Signal.kill.rawValue)
+    }
   }
 
   /// Joins any pending stop before marking the service ready for termination.
@@ -863,8 +889,8 @@ extension Vminitd: KrunProcessAgent {}
 
 /// Validates stop options before the service changes lifecycle state.
 struct KrunStopRequest: Sendable {
-  private let signal: Int32
-  private let timeout: Int64
+  fileprivate let signal: Int32
+  fileprivate let timeout: Int64
 
   init(options: ContainerStopOptions, defaultSignal: String?) throws {
     signal = try Signal(options.signal ?? defaultSignal ?? "SIGTERM").rawValue

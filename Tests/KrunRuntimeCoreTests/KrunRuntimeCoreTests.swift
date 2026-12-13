@@ -628,23 +628,27 @@ private actor ProcessAgent: KrunProcessAgent {
   private(set) var closes = 0
   private(set) var deletes = 0
   private let exit = AsyncStream<Void>.makeStream()
+  private let closed = AsyncStream<Void>.makeStream()
+  private let exitSignal: Int32
 
-  init(_ behavior: Behavior) {
+  init(_ behavior: Behavior, exitSignal: Int32 = SIGKILL) {
     self.behavior = behavior
+    self.exitSignal = exitSignal
   }
-
-  func finish() { exit.continuation.finish() }
 
   func signalProcess(id: String, containerID: String?, signal: Int32) async throws {
     signals.append(signal)
     if behavior == .rejectSignal || behavior == .disconnected { throw FixtureError.failure }
-    if signal == SIGKILL {
+    if behavior == .running && signal == exitSignal {
       behavior = .exit
-      finish()
+      exit.continuation.finish()
+      // Let the monitor close before the successful signal reply reaches stop.
+      for await _ in closed.stream {}
     }
   }
 
   func waitProcess(id: String, containerID: String?, timeoutInSeconds: Int64?) async throws -> Containerization.ExitStatus {
+    if closes > 0 { throw FixtureError.failure }
     switch behavior {
     case .running, .disconnected:
       if timeoutInSeconds != nil {
@@ -665,16 +669,20 @@ private actor ProcessAgent: KrunProcessAgent {
 
   func resizeProcess(id: String, containerID: String?, columns: UInt32, rows: UInt32) {}
   func deleteProcess(id: String, containerID: String?) { deletes += 1 }
-  func close() { closes += 1 }
+  func close() {
+    closes += 1
+    closed.continuation.finish()
+  }
 }
 
-@Test(arguments: [ProcessAgent.Behavior.rejectSignal, .disconnected, .failedWait])
-private func failedSignalAllowsRetryWithEscalation(_ failure: ProcessAgent.Behavior) async throws {
+@Test(arguments: [ProcessAgent.Behavior.rejectSignal, .disconnected, .failedWait], [SIGTERM, SIGKILL])
+private func stopRetrySurvivesMonitorClose(_ failure: ProcessAgent.Behavior, exitSignal: Int32) async throws {
   try await withBootedService { service in
-    let process = ProcessAgent(.running)
+    let process = ProcessAgent(.running, exitSignal: exitSignal)
     let io = try await KrunProcessIO.prepare(hostHandles: [], terminal: false, pool: .init(entries: []))
     await service.monitorProcess(id: "init", containerID: "init", agent: process, io: io)
-    let request = try KrunStopRequest(options: .default, defaultSignal: nil)
+    let options = ContainerStopOptions(timeoutInSeconds: 1, signal: nil)
+    let request = try KrunStopRequest(options: options, defaultSignal: nil)
     let controller = ProcessAgent(failure)
     let rejected = await service.beginStop {
       try await service.stopGuest(request, id: "init", agent: controller)
@@ -687,7 +695,7 @@ private func failedSignalAllowsRetryWithEscalation(_ failure: ProcessAgent.Behav
     }
     try await retry.value
     #expect(await controller.signals == [SIGTERM])
-    #expect(await process.signals == [SIGTERM, SIGKILL])
+    #expect(await process.signals == (exitSignal == SIGTERM ? [SIGTERM] : [SIGTERM, SIGKILL]))
     #expect(await service.state == .stopped)
     #expect(try await service.waitForProcess("init").exitCode == 42)
     #expect(await process.closes == 1)
