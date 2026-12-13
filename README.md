@@ -63,9 +63,11 @@ unprivileged. Native failures never fall back to external `vmnet-helper`.
 ## Install
 
 Install the package with Homebrew or mise, then run `container-krun-runtime-setup`. Setup copies the
-runtime into the plugin directory of the `container` on your `PATH` and installs the network helper,
-requesting sudo for the helper and for any root-owned plugin directory. Pass `--no-network`
-to skip the helper. This still requires write access to the plugin directory.
+runtime into the plugin directory of the `container` on your `PATH`. By default it also uses sudo
+to install the network helper and its sudo rule. Pass `--no-network` to skip both.
+
+Even with `--no-network`, setup uses sudo to install the plugin if you cannot write to the
+plugin directory or, when it does not exist yet, its nearest existing parent.
 
 **Restarting Apple Container interrupts running containers.** Finish other workloads before
 running the restart commands below.

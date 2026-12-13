@@ -539,10 +539,11 @@
           <li>Administrator approval for network helper installation</li>
         </ul>
         <p class="setup-note">
-          Setup requests sudo for the network helper and for root-owned plugin directories.
-          By default, it installs a persistent sudo rule that lets your account run the
-          network helper as root without a password. Pass <code>--no-network</code> to skip
-          both the helper and the rule. Then start containers with <code>--network none</code>.
+          By default, setup uses sudo to install the network helper and a persistent sudo rule
+          that lets your account run the helper as root without a password.
+          Pass <code>--no-network</code> to skip both and start containers with
+          <code>--network none</code>. Setup still uses sudo if you cannot write to the plugin
+          directory or, if it does not exist, its nearest existing parent.
           Restarting Apple Container interrupts running containers.
         </p>
       </div>
