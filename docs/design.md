@@ -147,9 +147,10 @@ wait that times out leaves init under observation and selects that connection
 for the next stop. If init has exited or neither connection can reach it,
 teardown proceeds. The caller receives the original stop error.
 
-Each process wait drains output for up to three seconds on success. The
-process then closes its connections and returns leases once, including on a
-failed wait. Only the result is retained for late waiters. Natural init exit
+Each successful process wait allows up to three seconds for output to drain.
+Nonblocking writes let shutdown cancel a relay even when the client stops
+reading. The process closes its connections and returns leases once, even
+after a failed wait. Only the result is retained for late waiters. Natural init exit
 starts the same cleanup as explicit stop. The process-owned wait can finish
 while public init waiters stay blocked until cleanup completes. An early reply
 could allow the API server to deregister the plugin during teardown.

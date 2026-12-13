@@ -710,6 +710,49 @@ private func failedSignalAllowsRetryWithEscalation(_ failure: ProcessAgent.Behav
   }
 }
 
+@Test(arguments: [false, true])
+func stoppedExecReleasesBlockedOutputAndKeepsItsStatus(readerResumes: Bool) async throws {
+  try await withBootedService { service in
+    let pipe = Pipe()
+    let entry = KrunSocketLayout.IOEntry(port: 123, path: "/tmp/ckr-\(UUID().uuidString)")
+    let pool = KrunPortPool(entries: [entry])
+    let io = try await KrunProcessIO.prepare(
+      hostHandles: [nil, pipe.fileHandleForWriting], terminal: false, pool: pool
+    )
+    let guest = FileHandle(
+      fileDescriptor: try KrunVMMControlChannel.connect(path: entry.path), closeOnDealloc: true
+    )
+    try await io.waitForGuestConnections()
+    io.startOutputRelays()
+    // The attached client stops reading while the exec writes more than a pipe can buffer.
+    let payload = Data(repeating: 65, count: 256 * 1024)
+    try guest.write(contentsOf: payload)
+    try guest.close()
+    var readable = pollfd(fd: pipe.fileHandleForReading.fileDescriptor, events: Int16(POLLIN), revents: 0)
+    try #require(poll(&readable, 1, 1000) == 1)
+
+    let agent = ProcessAgent(.exit)
+    await service.monitorProcess(id: "exec", containerID: "init", agent: agent, io: io)
+    if readerResumes {
+      let reader = Task.detached { try pipe.fileHandleForReading.readToEnd() }
+      #expect(try await service.waitForProcess("exec").exitCode == 42)
+      #expect(try await reader.value == payload)
+    }
+    // Rescue a stalled relay so a failed assertion cannot hang the test runner.
+    let watchdog = Task {
+      do { try await Task.sleep(for: .seconds(2)) } catch { return }
+      Issue.record("stop waited for the attached output reader")
+      _ = try? pipe.fileHandleForReading.readToEnd()
+    }
+    try await service.beginStop {}.value
+    watchdog.cancel()
+    await watchdog.value
+    #expect(await service.state == .stopped)
+    #expect(try await service.waitForProcess("exec").exitCode == 42)
+    #expect(try await pool.take(1).first?.port == entry.port)
+  }
+}
+
 @Test func shortExecsReleaseLeasesAndCacheFailures() async throws {
   try await withBootedService { service in
     let entry = KrunSocketLayout.IOEntry(port: 123, path: "/tmp/ckr-\(UUID().uuidString)")
