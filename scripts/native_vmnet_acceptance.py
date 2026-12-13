@@ -382,17 +382,23 @@ class Acceptance:
             self.observer.close()
 
     def _cleanup(self) -> None:
-        """Records each remaining resource that could not be removed."""
-        for container_id in sorted(self.created_containers):
-            try:
-                self.force_delete(container_id, f'cleanup-{container_id}')
-            except (OSError, RuntimeError, subprocess.SubprocessError) as error:
-                self.run.record(f'cleanup container {container_id}', False, str(error))
-        for network in sorted(self.created_networks):
-            try:
-                self.delete_network(network, f'cleanup-{network}')
-            except (OSError, RuntimeError) as error:
-                self.run.record(f'cleanup network {network}', False, str(error))
+        """Attempts all deletions before writing cleanup verdicts.
+
+        Raises:
+            OSError: The cleanup results could not be written.
+        """
+        failures = []
+        for kind, names, delete in (
+            ('container', self.created_containers, self.force_delete),
+            ('network', self.created_networks, self.delete_network),
+        ):
+            for name in sorted(names):
+                try:
+                    delete(name, f'cleanup-{name}')
+                except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+                    failures.append((f'cleanup {kind} {name}', str(error)))
+        for label, detail in failures:
+            self.run.record(label, False, detail)
         self.run.record('all acceptance resources removed',
                         not self.created_containers and not self.created_networks)
 

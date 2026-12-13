@@ -352,6 +352,21 @@ class CleanupTests(unittest.TestCase):
             acc.close()
         acc.observer.close.assert_called_once()
 
+    def test_failed_result_write_does_not_interrupt_remaining_deletions(self):
+        acc = acceptance.Acceptance.__new__(acceptance.Acceptance)
+        acc.observer = Mock()
+        acc.created_containers = {'first', 'second'}
+        acc.created_networks = {'one', 'two'}
+        acc.run = Mock()
+        acc.force_delete = Mock(side_effect=RuntimeError('container busy'))
+        acc.delete_network = Mock(side_effect=RuntimeError('network busy'))
+        acc.run.record.side_effect = OSError('results unavailable')
+        with self.assertRaisesRegex(OSError, 'results unavailable'):
+            acc.close()
+        self.assertEqual([call.args[0] for call in acc.force_delete.call_args_list], ['first', 'second'])
+        self.assertEqual([call.args[0] for call in acc.delete_network.call_args_list], ['one', 'two'])
+        acc.observer.close.assert_called_once()
+
 
 if __name__ == '__main__':
     unittest.main()
