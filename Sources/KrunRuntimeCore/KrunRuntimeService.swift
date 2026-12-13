@@ -40,6 +40,7 @@ public actor KrunRuntimeService {
   private var copyPortPool: KrunPortPool?
   private var processes: [String: ProcessRecord] = [:]
   private var stopTask: Task<Void, Error>?
+  private var retryStopOnMonitor = false
   private var network: KrunNetworkResources?
   private var lifecycleStartedAt: ContinuousClock.Instant?
 
@@ -150,6 +151,7 @@ public actor KrunRuntimeService {
 
   func registerContainer(_ config: ContainerConfiguration, stdio: [FileHandle?]) {
     self.config = config
+    retryStopOnMonitor = false
     processes = [config.id: .registered(config.initProcess, stdio)]
     state = .booted
   }
@@ -536,20 +538,29 @@ public actor KrunRuntimeService {
 
   func stopGuest(_ request: KrunStopRequest, id: String, agent: any KrunProcessAgent) async throws {
     if case .starting(let start) = processes[id] { _ = await start.result }
-    guard case .running(_, let wait) = processes[id] else { return }
+    guard case .running(let monitor, let wait) = processes[id] else { return }
+    let primary = retryStopOnMonitor ? monitor : agent
     do {
-      try await request.send(to: agent, id: id)
-    } catch {
-      // Preserve the RPC error, but distinguish a live process from a lost VM.
-      do {
-        _ = try await agent.waitProcess(id: id, containerID: id, timeoutInSeconds: 1)
-      } catch let probe as ContainerizationError where probe.code == .timeout {
-        throw error
-      } catch {
-        wait.cancel()
+      try await request.send(to: primary, id: id)
+    } catch let stopError {
+      // A broken controller connection says nothing about the separate init
+      // connection. Probe the other channel first and retry on a live one.
+      for useMonitor in [!retryStopOnMonitor, retryStopOnMonitor] {
+        let probe = useMonitor ? monitor : agent
+        do {
+          _ = try await probe.waitProcess(id: id, containerID: id, timeoutInSeconds: 1)
+        } catch let error as ContainerizationError where error.code == .timeout {
+          retryStopOnMonitor = useMonitor
+          throw stopError
+        } catch {
+          continue
+        }
+        _ = await wait.result
+        throw stopError
       }
+      wait.cancel()
       _ = await wait.result
-      throw error
+      throw stopError
     }
     _ = try await wait.value
   }

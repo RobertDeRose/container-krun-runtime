@@ -622,36 +622,38 @@ private func withBootedService(_ body: (KrunRuntimeService) async throws -> Void
 }
 
 private actor ProcessAgent: KrunProcessAgent {
-  enum Behavior { case running, rejectSignal, failedWait, timeout, exit }
+  enum Behavior { case running, rejectSignal, failedWait, disconnected, exit }
   private var behavior: Behavior
   private(set) var signals: [Int32] = []
   private(set) var closes = 0
   private(set) var deletes = 0
   private let exit = AsyncStream<Void>.makeStream()
-  private let onKill: (@Sendable () async -> Void)?
 
-  init(_ behavior: Behavior, onKill: (@Sendable () async -> Void)? = nil) {
+  init(_ behavior: Behavior) {
     self.behavior = behavior
-    self.onKill = onKill
   }
 
   func finish() { exit.continuation.finish() }
 
   func signalProcess(id: String, containerID: String?, signal: Int32) async throws {
     signals.append(signal)
-    if behavior == .rejectSignal { throw FixtureError.failure }
+    if behavior == .rejectSignal || behavior == .disconnected { throw FixtureError.failure }
     if signal == SIGKILL {
       behavior = .exit
-      await onKill?()
+      finish()
     }
   }
 
   func waitProcess(id: String, containerID: String?, timeoutInSeconds: Int64?) async throws -> Containerization.ExitStatus {
     switch behavior {
-    case .running:
+    case .running, .disconnected:
+      if timeoutInSeconds != nil {
+        if behavior == .disconnected { throw FixtureError.failure }
+        throw ContainerizationError(.timeout, message: "still running")
+      }
       for await _ in exit.stream {}
       try Task.checkCancellation()
-    case .rejectSignal, .timeout:
+    case .rejectSignal:
       throw ContainerizationError(.timeout, message: "still running")
     case .failedWait:
       throw FixtureError.failure
@@ -666,23 +668,26 @@ private actor ProcessAgent: KrunProcessAgent {
   func close() { closes += 1 }
 }
 
-@Test func failedSignalAllowsRetryWithEscalation() async throws {
+@Test(arguments: [ProcessAgent.Behavior.rejectSignal, .disconnected, .failedWait])
+private func failedSignalAllowsRetryWithEscalation(_ failure: ProcessAgent.Behavior) async throws {
   try await withBootedService { service in
     let process = ProcessAgent(.running)
     let io = try await KrunProcessIO.prepare(hostHandles: [], terminal: false, pool: .init(entries: []))
     await service.monitorProcess(id: "init", containerID: "init", agent: process, io: io)
     let request = try KrunStopRequest(options: .default, defaultSignal: nil)
+    let controller = ProcessAgent(failure)
     let rejected = await service.beginStop {
-      try await service.stopGuest(request, id: "init", agent: ProcessAgent(.rejectSignal))
+      try await service.stopGuest(request, id: "init", agent: controller)
     }
     await #expect(throws: FixtureError.self) { try await rejected.value }
     #expect(await service.state == .running)
-    let controller = ProcessAgent(.timeout) { await process.finish() }
+    #expect(await process.closes == 0)
     let retry = await service.beginStop {
       try await service.stopGuest(request, id: "init", agent: controller)
     }
     try await retry.value
-    #expect(await controller.signals == [SIGTERM, SIGKILL])
+    #expect(await controller.signals == [SIGTERM])
+    #expect(await process.signals == [SIGTERM, SIGKILL])
     #expect(await service.state == .stopped)
     #expect(try await service.waitForProcess("init").exitCode == 42)
     #expect(await process.closes == 1)
@@ -691,7 +696,7 @@ private actor ProcessAgent: KrunProcessAgent {
 
 @Test func unreachableGuestCancelsWaitAndFinishesTeardown() async throws {
   try await withBootedService { service in
-    let process = ProcessAgent(.running)
+    let process = ProcessAgent(.disconnected)
     let io = try await KrunProcessIO.prepare(hostHandles: [], terminal: false, pool: .init(entries: []))
     await service.monitorProcess(id: "init", containerID: "init", agent: process, io: io)
     let request = try KrunStopRequest(options: .default, defaultSignal: nil)

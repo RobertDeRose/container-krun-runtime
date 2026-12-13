@@ -141,9 +141,11 @@ returns the connected descriptor to the caller without leasing a stdio port.
 Stop validates its options and signal before claiming the operation. Concurrent
 stops join the same task. A running init receives the requested signal, its
 configured default, or SIGTERM. A grace-period timeout triggers SIGKILL.
-After an RPC error a bounded wait checks for exit. A still-running init permits
-a retry. An exited or unreachable guest proceeds to teardown. The stop caller
-receives the original error.
+The controller and init monitor have independent connections. If a stop RPC
+fails, the runtime checks for exit on the other connection first. A bounded
+wait that times out leaves init under observation and selects that connection
+for the next stop. If init has exited or neither connection can reach it,
+teardown proceeds. The caller receives the original stop error.
 
 Each process wait drains output for up to three seconds on success. The
 process then closes its connections and returns leases once, including on a
