@@ -327,7 +327,8 @@ class Acceptance:
 
     def stop_delete(self, evidence: ContainerEvidence, suffix: str) -> None:
         """Checks graceful stop, deletion, helper exit and launchd job removal."""
-        self.run.command(f'{suffix}-stop', ['container', 'stop', '--time', '5', evidence.container_id], timeout=20)
+        self.run.command(f'{suffix}-stop', ['container', 'stop', '--time', '5', evidence.container_id],
+                         timeout=20, cleanup=True)
         self.run.copy_bundle(evidence.bundle, f'{suffix}-stopped')
         log = (evidence.bundle / 'krun-vmm.log').read_text()
         native.vmm_stop_evidence(log)
@@ -335,7 +336,8 @@ class Acceptance:
             'retained until process exit' not in log,
             f'{evidence.container_id} reported quarantined native resources',
         )
-        self.run.command(f'{suffix}-delete', ['container', 'delete', evidence.container_id], timeout=20)
+        self.run.command(f'{suffix}-delete', ['container', 'delete', evidence.container_id],
+                         timeout=20, cleanup=True)
         require(wait_pid_gone(evidence.helper_pid), f'{evidence.container_id} VMM helper remained after delete')
         self._confirm_unloaded(evidence.container_id)
 
@@ -349,10 +351,11 @@ class Acceptance:
         """Tracks the ID until both the CLI record and helper job are gone.
 
         Raises:
+            OSError: The CLI could not start or deletion evidence could not be saved.
             RuntimeError: Deletion times out or disappearance cannot be verified.
         """
         result = native.run_command(['container', 'delete', '--force', container_id],
-                                    self.run.directory / f'{suffix}-force-delete.txt', 20)
+                                    self.run.directory / f'{suffix}-force-delete.txt', 20, cleanup=True)
         require(not result.timed_out and result.code != 124, f'delete timed out for {container_id}')
         inspect = native.run_command(['container', 'inspect', container_id],
                                      self.run.directory / f'{suffix}-after-force-delete-inspect.txt', 5)
@@ -371,7 +374,7 @@ class Acceptance:
 
     def delete_network(self, name: str, suffix: str) -> None:
         """Removes a network from tracking only after successful deletion."""
-        self.run.command(f'network-{suffix}-delete', ['container', 'network', 'delete', name])
+        self.run.command(f'network-{suffix}-delete', ['container', 'network', 'delete', name], cleanup=True)
         self.created_networks.discard(name)
 
     def close(self) -> None:

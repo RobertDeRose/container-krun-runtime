@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -226,13 +226,15 @@ class Result:
     timed_out: bool = False
 
 
-def run_command(argv: list[str], path: Path, timeout: float) -> Result:
+def run_command(argv: list[str], path: Path, timeout: float, *, cleanup: bool = False) -> Result:
     """Runs a command with a deadline and saves its combined output.
 
     Args:
         argv: Executable and arguments passed directly to the child.
         path: Output file to replace. A sibling .command.json records the result.
         timeout: Seconds before terminating the process group.
+        cleanup: Run even if the output file cannot be opened, then raise the
+            evidence error so an unverified deletion cannot count as a pass.
 
     Returns:
         A Result with the exit code and captured text. Timeout or interruption
@@ -242,7 +244,15 @@ def run_command(argv: list[str], path: Path, timeout: float) -> Result:
         OSError: The child cannot start or evidence cannot be written.
     """
     timed_out = False
-    with path.open('wb') as output:
+    evidence_error = None
+    try:
+        capture = path.open('wb')
+    except OSError as error:
+        if not cleanup:
+            raise
+        evidence_error = error
+        capture = nullcontext(subprocess.DEVNULL)
+    with capture as output:
         child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=output,
                                  stderr=subprocess.STDOUT, start_new_session=True)
         try:
@@ -267,6 +277,8 @@ def run_command(argv: list[str], path: Path, timeout: float) -> Result:
             except subprocess.TimeoutExpired:
                 pass
             code = 124
+    if evidence_error is not None:
+        raise evidence_error
     text = path.read_text(errors='replace')
     path.with_suffix('.command.json').write_text(json.dumps(
         {'argv': argv, 'timeout_seconds': timeout, 'exit_code': code, 'timed_out': timed_out}, indent=2) + '\n')
@@ -290,7 +302,7 @@ class Run:
         (self.directory / 'results.txt').write_text('\n'.join(self.results) + '\n')
 
     def command(self, name: str, argv: list[str], *, timeout: float | None = None,
-                required: bool = True) -> str:
+                required: bool = True, cleanup: bool = False) -> str:
         """Captures output and optionally requires a successful exit.
 
         Args:
@@ -298,15 +310,17 @@ class Run:
             argv: Executable and arguments.
             timeout: Deadline in seconds, defaulting to the run's timeout.
             required: Whether a nonzero exit fails the check.
+            cleanup: Attempt cleanup even when its output file cannot be opened.
 
         Returns:
             Combined standard output and error.
 
         Raises:
+            OSError: The child could not start or evidence could not be saved.
             RuntimeError: A required command failed or timed out.
         """
         print(f'RUN: {name}', flush=True)
-        result = run_command(argv, self.directory / f'{name}.txt', timeout or self.timeout)
+        result = run_command(argv, self.directory / f'{name}.txt', timeout or self.timeout, cleanup=cleanup)
         if required:
             self.record(name, result.code == 0, '' if result.code == 0 else f'exit={result.code}; see {name}.txt')
             require(result.code == 0, f'{name} failed')
@@ -426,6 +440,35 @@ class BackendObserver:
         self.run.record('no external packet helper or legacy socket fallback during validation', clean)
 
 
+def _cleanup_container(run: Run, bundle: Path, container_id: str) -> None:
+    """Attempts stop and deletion before persisting any cleanup verdicts.
+
+    Args:
+        run: Evidence collector for this invocation.
+        bundle: Container bundle to capture before each operation.
+        container_id: Name of the container whose launch was attempted.
+
+    Raises:
+        OSError: Cleanup verdicts could not be saved.
+    """
+    verdicts = []
+    for phase, name, argv in (
+        ('live', 'container-stop', ['container', 'stop', '--time', '5', container_id]),
+        ('stopped', 'container-delete', ['container', 'delete', container_id]),
+    ):
+        try:
+            run.copy_bundle(bundle)
+        except OSError as error:
+            verdicts.append((f'capture {phase} bundle', False, str(error)))
+        try:
+            result = run_command(argv, run.directory / f'{name}.txt', 20, cleanup=True)
+            verdicts.append((name, result.code == 0, '' if result.code == 0 else f'exit={result.code}'))
+        except (OSError, subprocess.SubprocessError) as error:
+            verdicts.append((name, False, str(error)))
+    for name, ok, detail in verdicts:
+        run.record(name, ok, detail)
+
+
 def execute(args: argparse.Namespace, run: Run, container_id: str) -> None:
     """Exercises a single native NIC and records cleanup even on failure.
 
@@ -531,23 +574,8 @@ def execute(args: argparse.Namespace, run: Run, container_id: str) -> None:
     finally:
         # Cleanup errors are additional evidence, not replacements for the original failure.
         try:
-            try:
-                run.copy_bundle(bundle)
-            except OSError as error:
-                run.record('capture live bundle', False, str(error))
             if created:
-                for name, argv in [('container-stop', ['container', 'stop', '--time', '5', container_id]),
-                                   ('container-delete', ['container', 'delete', container_id])]:
-                    try:
-                        result = run_command(argv, run.directory / f'{name}.txt', 20)
-                        run.record(name, result.code == 0, '' if result.code == 0 else f'exit={result.code}')
-                    except Exception as error:
-                        run.record(name, False, str(error))
-                    if name == 'container-stop':
-                        try:
-                            run.copy_bundle(bundle)
-                        except OSError as error:
-                            run.record('capture stopped bundle', False, str(error))
+                _cleanup_container(run, bundle, container_id)
                 if helper_pid is not None:
                     deadline = time.monotonic() + 10
                     alive = True

@@ -281,6 +281,25 @@ class AcceptanceShapeTests(unittest.TestCase):
 
 
 class CleanupTests(unittest.TestCase):
+    def test_missing_evidence_directory_does_not_prevent_deletion(self):
+        with tempfile.TemporaryDirectory() as directory:
+            acc = acceptance.Acceptance.__new__(acceptance.Acceptance)
+            acc.run = acceptance.native.Run(Path(directory) / 'missing', 1)
+            acc.observer = Mock()
+            acc.created_containers = {'first', 'second'}
+            acc.created_networks = {'one', 'two'}
+            with (patch.object(acceptance.subprocess, 'Popen') as spawn, patch('builtins.print')):
+                spawn.return_value.wait.return_value = 0
+                with self.assertRaises(OSError):
+                    acc.close()
+            self.assertEqual([call.args[0] for call in spawn.call_args_list], [
+                ['container', 'delete', '--force', 'first'],
+                ['container', 'delete', '--force', 'second'],
+                ['container', 'network', 'delete', 'one'],
+                ['container', 'network', 'delete', 'two'],
+            ])
+            acc.observer.close.assert_called_once()
+
     def test_unrelated_failure_or_timeout_is_not_a_rejection(self):
         for result in (acceptance.native.Result(124, 'reserved', True),
                        acceptance.native.Result(1, 'command failed'),

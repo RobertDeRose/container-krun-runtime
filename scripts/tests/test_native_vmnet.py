@@ -161,6 +161,37 @@ Load command 2
 
 
 class BoundedCommandTests(unittest.TestCase):
+    def test_ordinary_command_requires_writable_evidence_before_launch(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(validation.subprocess, 'Popen') as spawn:
+            with self.assertRaises(OSError):
+                validation.run_command(['container', 'run'], Path(directory) / 'missing' / 'run.txt', 1)
+            spawn.assert_not_called()
+
+    def test_cleanup_runs_once_even_if_output_or_metadata_cannot_be_saved(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            marker = root / 'attempts'
+            argv = [sys.executable, '-c', 'import sys\nwith open(sys.argv[1], "a") as f: f.write("x")', str(marker)]
+            (root / 'delete.command.json').mkdir()
+            for count, path in enumerate((root / 'missing/delete.txt', root / 'delete.txt'), start=1):
+                with self.assertRaises(OSError):
+                    validation.run_command(argv, path, 2, cleanup=True)
+                self.assertEqual(marker.read_text(), 'x' * count)
+
+    def test_single_nic_cleanup_runs_after_bundle_and_report_failures(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            run = validation.Run(root / 'missing', 1)
+            (root / 'boot.log').touch()
+            with patch.object(validation.subprocess, 'Popen') as spawn, patch('builtins.print'):
+                spawn.return_value.wait.return_value = 0
+                with self.assertRaises(OSError):
+                    validation._cleanup_container(run, root, 'test')
+            self.assertEqual([call.args[0] for call in spawn.call_args_list], [
+                ['container', 'stop', '--time', '5', 'test'],
+                ['container', 'delete', 'test'],
+            ])
+
     def test_preserves_nonzero_status(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             result = validation.run_command([sys.executable, '-c', 'print("details"); raise SystemExit(23)'],

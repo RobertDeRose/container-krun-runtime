@@ -113,9 +113,13 @@ Before forced deletion, the collector requires the intended failure diagnostic
 and an unloaded job. The port test requires the runtime to identify the first
 bound listener and the reserved port that rejected the second bind. It then
 checks that the first port is free. After forced deletion, cleanup checks both
-the CLI record and the launchd job again. Cleanup attempts every remaining
-container and network deletion before reporting deletion failures, so a
-results write error cannot skip the next resource.
+the CLI record and the launchd job again.
+
+Both collectors attempt cleanup even if the evidence directory becomes
+unwritable. Stop and delete commands keep their usual deadlines. If a
+command log cannot be opened, the collector discards that command's output
+and reports the missing evidence as a failure. It still attempts the
+remaining deletions.
 
 Timeouts and unconfirmed cleanup fail the run. Full acceptance includes the
 [runtime collectors](validation.md#runtime-collectors). Use `--skip-regression`
