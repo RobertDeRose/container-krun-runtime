@@ -6,8 +6,8 @@
 #   container-krun-runtime-setup --uninstall [--prefix <install-root>]
 #   container-krun-runtime-setup --print-prefix [--prefix <install-root>]
 #
-# Registering the plugin needs no privileges when container's install root is
-# writable (Homebrew, mise). Networking needs a root-owned copy of the VMM
+# Registering the plugin needs write access to the installation parent and
+# any existing plugin directory. Networking needs a root-owned copy of the VMM
 # helper and libkrun plus a sudo rule that lets this user run only that copy;
 # --no-network skips that part, leaving --network none containers working.
 set -euo pipefail
@@ -59,15 +59,19 @@ case "$user" in ''|*[!A-Za-z0-9._-]*) echo "unsupported sudoers user name: $user
 destination="$prefix/libexec/container-plugins/$name"
 parent="$(dirname "$destination")"
 
-# Plugin directories under /usr/local (Apple's installer) are root-owned.
-ancestor="$parent"
-while [[ ! -e "$ancestor" ]]; do ancestor="$(dirname "$ancestor")"; done
-as_owner() { if [[ -w "$ancestor" ]]; then "$@"; else /usr/bin/sudo "$@"; fi; }
-
 if [[ -e "$destination" || -L "$destination" ]]; then
   [[ -f "$destination/.$name" && ! -L "$destination" ]] || {
     echo "Refusing to replace $destination: it is not this plugin's installation" >&2; exit 1;
   }
+fi
+
+# Decide before the swap. The old directory keeps its permissions as the backup.
+ancestor="$parent"
+while [[ ! -e "$ancestor" ]]; do ancestor="$(dirname "$ancestor")"; done
+if [[ ! -w "$ancestor" || ( -d "$destination" && ! -w "$destination" ) ]]; then
+  as_owner() { /usr/bin/sudo "$@"; }
+else
+  as_owner() { "$@"; }
 fi
 
 # Reject symlinks, non-root owners, group/other write access, and ACL grants on

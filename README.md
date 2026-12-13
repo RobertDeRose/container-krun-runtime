@@ -66,8 +66,9 @@ Install the package with Homebrew or mise, then run `container-krun-runtime-setu
 runtime into the plugin directory of the `container` on your `PATH`. By default it also uses sudo
 to install the network helper and its sudo rule. Pass `--no-network` to skip both.
 
-Even with `--no-network`, setup uses sudo to install the plugin if you cannot write to the
-plugin directory or, when it does not exist yet, its nearest existing parent.
+Even with `--no-network`, setup uses sudo if you cannot write to the nearest existing parent
+of the plugin directory. For upgrades and removal, it also checks write access to the existing
+plugin directory so it can remove the old files.
 
 **Restarting Apple Container interrupts running containers.** Finish other workloads before
 running the restart commands below.

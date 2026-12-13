@@ -42,12 +42,11 @@ class BuildScriptsTests(unittest.TestCase):
         self.assertEqual(self.setup_prefix(), '/custom')
         self.assertEqual(self.setup_prefix('--prefix', '/override'), '/override')
 
-    def test_unmarked_destination_is_preserved(self):
-        destination = self.root / 'libexec/container-plugins/container-krun-runtime'
-        destination.mkdir(parents=True)
-        # Run an isolated copy with no path to sudo or the global helper.
-        setup = self.root / 'setup.sh'
-        source = SETUP.read_text().replace('/usr/bin/sudo', '/usr/bin/false')
+    def isolated_setup(self, sudo='/usr/bin/false'):
+        """Returns a setup copy that cannot touch the installed helper or invoke real sudo."""
+        setup = self.root / 'cli/setup.sh'
+        setup.parent.mkdir()
+        source = SETUP.read_text().replace('/usr/bin/sudo', sudo)
         for path in ('/Library/PrivilegedHelperTools', '/private/etc/sudoers.d'):
             source = source.replace(path, str(self.root / 'private'))
         setup.write_text(source)
@@ -56,11 +55,59 @@ class BuildScriptsTests(unittest.TestCase):
             stub = self.root / command
             stub.write_text(f'#!/bin/bash\n{value}\n')
             stub.chmod(0o755)
+        return setup
+
+    def test_unmarked_destination_is_preserved(self):
+        destination = self.root / 'libexec/container-plugins/container-krun-runtime'
+        destination.mkdir(parents=True)
+        setup = self.isolated_setup()
         result = subprocess.run(['/bin/bash', setup, '--prefix', self.root, '--uninstall'],
                                 text=True, capture_output=True, env=self.env)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('Refusing to replace', result.stderr)
         self.assertTrue(destination.exists())
+
+    @unittest.skipIf(os.getuid() == 0, 'requires unprivileged directory access checks')
+    def test_setup_checks_both_parent_and_existing_plugin_before_replacement(self):
+        name = 'container-krun-runtime'
+        for folder in ('bin', 'share', 'lib'):
+            (self.root / folder).mkdir()
+        for file in (f'.{name}', 'config.toml', f'bin/{name}', 'bin/container-krun-vmm-helper', 'lib/libkrun.dylib'):
+            (self.root / file).touch(mode=0o755)
+        sudo = self.root / 'fake-sudo'
+        sudo.write_text('''#!/bin/bash
+echo "$1" >> "$LOG"
+chmod u+w "$PLUGIN_PARENT"
+if [[ "$1" == rm && -d "$4" ]]; then chmod u+w "$4"; fi
+exec "$@"
+''')
+        sudo.chmod(0o755)
+        setup = self.isolated_setup(sudo.name)
+        plugin = self.root / 'libexec/container-plugins' / name
+        log = self.root / 'sudo.log'
+        env = dict(self.env, LOG=str(log), PLUGIN_PARENT=str(plugin.parent))
+        command = ['/bin/bash', setup, '--prefix', self.root, '--no-network']
+        for _ in range(2):  # Fresh install and writable upgrade.
+            subprocess.run(command, env=env, capture_output=True, check=True)
+        self.assertFalse(log.exists())
+        for readonly in (plugin.parent, plugin):
+            with self.subTest(readonly=readonly):
+                readonly.chmod(0o555)
+                try:
+                    subprocess.run(command, env=env, capture_output=True, check=True)
+                    self.assertIn('rm', log.read_text().splitlines())
+                    self.assertFalse(list(plugin.parent.glob('*.previous')))
+                finally:
+                    for folder in [plugin.parent, *plugin.parent.iterdir()]:
+                        folder.chmod(0o755)
+                log.unlink()
+        plugin.chmod(0o555)
+        try:
+            subprocess.run([*command, '--uninstall'], env=env, capture_output=True, check=True)
+            self.assertFalse(plugin.exists())
+        finally:
+            if plugin.exists():
+                plugin.chmod(0o755)
 
     def test_raw_and_signed_provenance_are_distinct(self):
         raw, signed, manifest = [self.root / name for name in ('raw', 'signed', 'manifest')]
