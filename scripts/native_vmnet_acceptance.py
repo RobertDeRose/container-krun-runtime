@@ -326,12 +326,16 @@ class Acceptance:
         )
         self.run.command(f'{suffix}-delete', ['container', 'delete', evidence.container_id], timeout=20)
         require(wait_pid_gone(evidence.helper_pid), f'{evidence.container_id} VMM helper remained after delete')
-        require(wait_helper_job_unloaded(evidence.container_id),
-                f'{evidence.container_id} VMM helper launchd job remained after delete')
-        self.created_containers.discard(evidence.container_id)
+        self._confirm_unloaded(evidence.container_id)
+
+    def _confirm_unloaded(self, container_id: str) -> None:
+        """Stops tracking a deleted container only after its helper job is gone."""
+        require(wait_helper_job_unloaded(container_id),
+                f'{container_id} VMM helper launchd job remained after delete')
+        self.created_containers.discard(container_id)
 
     def force_delete(self, container_id: str, suffix: str) -> None:
-        """Keeps the ID tracked until inspection explicitly confirms absence.
+        """Tracks the ID until both the CLI record and helper job are gone.
 
         Raises:
             RuntimeError: Deletion times out or disappearance cannot be verified.
@@ -344,7 +348,7 @@ class Acceptance:
         require_rejection(inspect, rf'container not found:\s+{re.escape(container_id)}(?:\s|$)')
         if result.code != 0:
             require_rejection(result, r'not found|does not exist|notFound')
-        self.created_containers.discard(container_id)
+        self._confirm_unloaded(container_id)
 
     def create_network(self, suffix: str, subnet: str, variant: str = 'allocationOnly') -> str:
         """Creates a uniquely named test network and tracks it for cleanup."""
@@ -361,10 +365,17 @@ class Acceptance:
 
     def close(self) -> None:
         """Attempts all remaining deletions and records failures before ending observation."""
+        try:
+            self._cleanup()
+        finally:
+            self.observer.close()
+
+    def _cleanup(self) -> None:
+        """Records each remaining resource that could not be removed."""
         for container_id in sorted(self.created_containers):
             try:
                 self.force_delete(container_id, f'cleanup-{container_id}')
-            except (OSError, RuntimeError) as error:
+            except (OSError, RuntimeError, subprocess.SubprocessError) as error:
                 self.run.record(f'cleanup container {container_id}', False, str(error))
         for network in sorted(self.created_networks):
             try:
@@ -373,7 +384,6 @@ class Acceptance:
                 self.run.record(f'cleanup network {network}', False, str(error))
         self.run.record('all acceptance resources removed',
                         not self.created_containers and not self.created_networks)
-        self.observer.close()
 
 
 def stats(run: native.Run, label: str, container_id: str) -> Any:

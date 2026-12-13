@@ -286,9 +286,38 @@ class CleanupTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     acc.force_delete('example', 'test')
             self.assertEqual(acc.created_containers, {'example'})
-        with patch.object(acceptance.native, 'run_command', side_effect=[result(0, ''), absent]):
+        with (patch.object(acceptance.native, 'run_command', side_effect=[result(0, ''), absent]),
+              patch.object(acceptance, 'wait_helper_job_unloaded', return_value=True)):
             acc.force_delete('example', 'test')
         self.assertEqual(acc.created_containers, set())
+
+    def test_cleanup_does_not_forget_a_loaded_helper(self):
+        acc = acceptance.Acceptance.__new__(acceptance.Acceptance)
+        acc.observer = Mock()
+        acc.created_containers = {'example'}
+        acc.created_networks = set()
+        results = [acceptance.native.Result(0, ''),
+                   acceptance.native.Result(1, 'container not found: example')]
+        with (tempfile.TemporaryDirectory() as directory,
+              patch.object(acceptance.native, 'run_command', side_effect=results),
+              patch.object(acceptance, 'wait_helper_job_unloaded', return_value=False),
+              patch('builtins.print')):
+            acc.run = acceptance.native.Run(Path(directory), 1)
+            acc.close()
+        self.assertEqual(acc.created_containers, {'example'})
+        self.assertIn('FAIL: all acceptance resources removed', acc.run.results)
+        acc.observer.close.assert_called_once()
+
+    def test_cleanup_finalizes_observer_when_reporting_fails(self):
+        acc = acceptance.Acceptance.__new__(acceptance.Acceptance)
+        acc.observer = Mock()
+        acc.created_containers = set()
+        acc.created_networks = set()
+        acc.run = Mock()
+        acc.run.record.side_effect = OSError('results unavailable')
+        with self.assertRaisesRegex(OSError, 'results unavailable'):
+            acc.close()
+        acc.observer.close.assert_called_once()
 
 
 if __name__ == '__main__':
