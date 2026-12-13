@@ -32,7 +32,8 @@ for the privilege transition and helper installation.
    helper output to `krun-vmm.log`. The boot console has its own log.
 4. Listen on `/tmp/ckr-<prefix>-<suffix>/vmm` in a private directory. Start
    the job and accept its control connection from the runtime user's UID.
-   This handshake has its own 30-second deadline and ends early on job exit.
+   This handshake has its own 30-second deadline. A delayed PID stays pending
+   until launchd publishes it, the job exits or the deadline expires.
 5. Dial vminitd through the separate `vminit` socket on guest port `1024`.
    Readiness requires a successful statistics RPC. Within a 30-second window
    the first probe gets 50 ms at boot or 100 ms for a process connection.

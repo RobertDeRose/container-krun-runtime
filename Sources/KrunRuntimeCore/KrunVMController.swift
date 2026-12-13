@@ -454,7 +454,7 @@ public final class KrunVMController: @unchecked Sendable {
       attempt += 1
       // Raw UDS failures back off; stale connected probes retry more quickly.
       var retryDelay: Duration = .milliseconds(100)
-      guard helper.isRunning else {
+      guard helper.status != .exited else {
         let log = (try? String(contentsOf: helperLogPath, encoding: .utf8)) ?? ""
         throw ContainerizationError(
           .internalError,
@@ -687,7 +687,7 @@ public final class KrunVMController: @unchecked Sendable {
       {
         return control
       }
-      guard helper.isRunning else {
+      guard helper.status != .exited else {
         let log = (try? String(contentsOf: helperLogPath, encoding: .utf8)) ?? ""
         throw ContainerizationError(
           .internalError,

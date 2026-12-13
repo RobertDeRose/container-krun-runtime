@@ -27,21 +27,61 @@ final class KrunHelperJob: @unchecked Sendable {
     self.domain = domain
   }
 
-  /// Process ID of the job (sudo for the native helper), 0 until launchd reports one.
-  var processIdentifier: pid_t {
-    lock.lock()
-    defer { lock.unlock() }
-    if cachedPID == 0 {
-      cachedPID = Self.runningPID(domain: domain, label: label) ?? 0
-    }
-    return cachedPID
+  enum Status: Equatable {
+    case pending
+    case running(pid_t)
+    case exited
   }
 
-  var isRunning: Bool {
-    let pid = processIdentifier
-    guard pid > 0 else { return false }
-    // The native job runs as root; EPERM still means the process exists.
-    return kill(pid, 0) == 0 || errno == EPERM
+  /// Process ID of the job (sudo for the native helper), 0 until launchd reports one.
+  var processIdentifier: pid_t {
+    guard case .running(let pid) = status else { return 0 }
+    return pid
+  }
+
+  var isRunning: Bool { processIdentifier > 0 }
+
+  var status: Status {
+    lock.withLock {
+      if cachedPID == 0 {
+        let result = Self.launchctl(["print", "\(domain)/\(label)"])
+        let observed = Self.jobStatus(status: result.status, output: result.output)
+        guard case .running(let pid) = observed else { return observed }
+        cachedPID = pid
+      }
+      // The native job runs as root. EPERM still means the process exists.
+      return kill(cachedPID, 0) == 0 || errno == EPERM ? .running(cachedPID) : .exited
+    }
+  }
+
+  // Bootstrap registers the job before launchd necessarily publishes a PID.
+  // Only positive evidence of exit should shorten the readiness deadline.
+  static func jobStatus(status: Int32, output: String) -> Status {
+    guard status == 0 else {
+      return output.localizedCaseInsensitiveContains("could not find service") ? .exited : .pending
+    }
+    var exited = false
+    for line in output.split(separator: "\n") {
+      let fields = line.split(separator: "=", maxSplits: 1).map {
+        $0.trimmingCharacters(in: .whitespaces)
+      }
+      guard fields.count == 2 else { continue }
+      switch fields[0] {
+      case "pid":
+        if let pid = pid_t(fields[1]), pid > 0 { return .running(pid) }
+      case "last exit code":
+        if Int(fields[1]) != nil { exited = true }
+      case "last terminating signal":
+        if let signal = fields[1].split(separator: " ").last.flatMap({ Int($0) }), signal > 0 {
+          exited = true
+        }
+      case "state" where fields[1] == "exited":
+        exited = true
+      default:
+        break
+      }
+    }
+    return exited ? .exited : .pending
   }
 
   static func label(forContainer id: String) -> String {
@@ -103,20 +143,6 @@ final class KrunHelperJob: @unchecked Sendable {
       Thread.sleep(forTimeInterval: 0.005)
     }
     if isRunning { log.error("VMM helper \(label) still running after bootout") }
-  }
-
-  private static func runningPID(domain: String, label: String) -> pid_t? {
-    let result = launchctl(["print", "\(domain)/\(label)"])
-    guard result.status == 0 else { return nil }
-    for line in result.output.split(separator: "\n") {
-      let fields = line.split(separator: "=", maxSplits: 1).map {
-        $0.trimmingCharacters(in: .whitespaces)
-      }
-      if fields.count == 2, fields[0] == "pid", let pid = pid_t(fields[1]), pid > 0 {
-        return pid
-      }
-    }
-    return nil
   }
 
   /// Run launchctl with posix_spawn. Foundation's Process costs about 65 ms per

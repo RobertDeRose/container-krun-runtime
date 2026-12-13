@@ -38,6 +38,16 @@ import Testing
       == "com.github.robertderose.container-krun-runtime.vmm.a_b_c")
 }
 
+@Test func helperJobWaitsForDelayedPIDAndRecognizesExit() {
+  let pending = "state = spawn scheduled\nlast exit code = (never exited)"
+  #expect(KrunHelperJob.jobStatus(status: 0, output: pending) == .pending)
+  #expect(KrunHelperJob.jobStatus(status: 0, output: "state = running\npid = 123") == .running(123))
+  #expect(KrunHelperJob.jobStatus(status: 0, output: "last exit code = 0") == .exited)
+  #expect(KrunHelperJob.jobStatus(status: 0, output: "last terminating signal = 9") == .exited)
+  #expect(KrunHelperJob.jobStatus(status: 113, output: "Could not find service") == .exited)
+  #expect(KrunHelperJob.jobStatus(status: 1, output: "temporary error") == .pending)
+}
+
 @Test func copyPortPoolRotatesReleasedMappings() async throws {
   let entries = (0..<3).map { index in
     KrunSocketLayout.IOEntry(port: UInt32(index), path: "/tmp/copy-\(index)")
