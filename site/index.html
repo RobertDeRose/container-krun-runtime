@@ -538,7 +538,13 @@
           <li>Apple Container 1.5.0 or later</li>
           <li>Administrator approval for network helper installation</li>
         </ul>
-        <p class="setup-note">Setup requests sudo for the network helper and for root-owned plugin directories. <code>--no-network</code> skips helper installation and supports <code>--network none</code>. Restarting Apple Container interrupts running containers.</p>
+        <p class="setup-note">
+          Setup requests sudo for the network helper and for root-owned plugin directories.
+          By default, it installs a persistent sudo rule that lets your account run the
+          network helper as root without a password. Pass <code>--no-network</code> to skip
+          both the helper and the rule. Then start containers with <code>--network none</code>.
+          Restarting Apple Container interrupts running containers.
+        </p>
       </div>
       <div class="tabs">
         <div class="tablist" role="tablist" aria-label="Install method">
