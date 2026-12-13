@@ -88,6 +88,71 @@ actor KrunProcessLog {
   }
 }
 
+// Stdout and stderr may share a pipe. Serialize each readiness check and
+// write so both relays cannot claim the same space. Waiting yields the actor.
+private actor KrunOutputWriter {
+  func write(_ data: Data, to host: FileHandle) async -> Bool {
+    let fd = host.fileDescriptor
+    var offset = 0
+    var stalled = 0
+    while offset < data.count {
+      guard !Task.isCancelled else { return false }
+      var info = stat()
+      guard fstat(fd, &info) == 0 else { return false }
+      let type = info.st_mode & mode_t(S_IFMT)
+      var count = data.count - offset
+      if type == mode_t(S_IFIFO) {
+        // Darwin can report POLLOUT when another atomic write would still
+        // block. Limit outstanding bytes on the client pipe to PIPE_BUF.
+        let available = Int(PIPE_BUF) - Int(info.st_size)
+        if available <= 0 {
+          // Let an active reader catch up without a timer on every chunk.
+          // Back off when the client has stopped consuming output.
+          if stalled < 8 {
+            stalled += 1
+            await Task.yield()
+          } else {
+            try? await Task.sleep(for: .milliseconds(1))
+          }
+          continue
+        }
+        stalled = 0
+        count = min(count, available)
+      }
+      let written = data.withUnsafeBytes { bytes in
+        let buffer = bytes.baseAddress!.advanced(by: offset)
+        if type == mode_t(S_IFSOCK) {
+          return Darwin.send(fd, buffer, count, MSG_DONTWAIT)
+        }
+        return Darwin.write(fd, buffer, count)
+      }
+      if written > 0 {
+        offset += written
+      } else if written < 0 && errno == EAGAIN {
+        await waitUntilWritable(fd)
+      } else if written == 0 || errno != EINTR {
+        return false
+      }
+    }
+    return true
+  }
+
+  // Resume once, after Dispatch has stopped using the descriptor. Either
+  // writable space or task cancellation can end this wait.
+  private func waitUntilWritable(_ fd: Int32) async {
+    let source = DispatchSource.makeWriteSource(fileDescriptor: fd)
+    await withTaskCancellationHandler {
+      await withCheckedContinuation { continuation in
+        source.setEventHandler { source.cancel() }
+        source.setCancelHandler { continuation.resume() }
+        source.activate()
+      }
+    } onCancel: {
+      source.cancel()
+    }
+  }
+}
+
 /// Owns one process's host streams, guest connections and stdio leases.
 public final class KrunProcessIO: @unchecked Sendable {
   /// The guest stdin mapping, absent for a closed input stream.
@@ -248,9 +313,15 @@ public final class KrunProcessIO: @unchecked Sendable {
   ///
   /// - Throws: An error if any expected connection fails.
   public func waitForGuestConnections() async throws {
-    for index in 0..<3 {
-      guestHandles[index] = try await accepts[index].value
-      try? listeners[index]?.close()
+    try await withTaskCancellationHandler {
+      for index in accepts.indices {
+        guestHandles[index] = try await accepts[index].value
+        try? listeners[index]?.close()
+      }
+      try Task.checkCancellation()
+    } onCancel: {
+      // These accepts started before the create RPC and outlive its caller.
+      for accept in self.accepts { accept.cancel() }
     }
   }
 
@@ -278,17 +349,18 @@ public final class KrunProcessIO: @unchecked Sendable {
   }
 
   func startOutputRelays() {
+    let writer = KrunOutputWriter()
     for index in 1...2 {
       guard let guest = guestHandles[index] else { continue }
       let host = hostHandles[index]
       let processLog = processLog
       outputTasks.append(
         Task {
-          var hostWritable = host.map(Self.makeNonBlocking) ?? false
+          var hostWritable = host != nil
           for await data in Self.stream(guest) {
             if Task.isCancelled { break }
             if let host, hostWritable {
-              hostWritable = await Self.writeOutput(data, to: host)
+              hostWritable = await writer.write(data, to: host)
             }
             if let processLog {
               await processLog.write(data)
@@ -300,47 +372,6 @@ public final class KrunProcessIO: @unchecked Sendable {
           try? guest.close()
         }
       )
-    }
-  }
-
-  // A blocking pipe write cannot observe task cancellation. The client may
-  // stop reading before the guest exits, including during container teardown.
-  private static func makeNonBlocking(_ handle: FileHandle) -> Bool {
-    let fd = handle.fileDescriptor
-    let flags = fcntl(fd, F_GETFL)
-    return flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0
-  }
-
-  private static func writeOutput(_ data: Data, to host: FileHandle) async -> Bool {
-    var offset = 0
-    while offset < data.count {
-      guard !Task.isCancelled else { return false }
-      let written = data.withUnsafeBytes { bytes in
-        Darwin.write(host.fileDescriptor, bytes.baseAddress!.advanced(by: offset), bytes.count - offset)
-      }
-      if written > 0 {
-        offset += written
-      } else if written < 0 && errno == EAGAIN {
-        await waitUntilWritable(host.fileDescriptor)
-      } else if written == 0 || errno != EINTR {
-        return false
-      }
-    }
-    return true
-  }
-
-  // Resume once, after Dispatch has stopped using the descriptor. Either
-  // writable space or task cancellation can end this wait.
-  private static func waitUntilWritable(_ fd: Int32) async {
-    let source = DispatchSource.makeWriteSource(fileDescriptor: fd)
-    await withTaskCancellationHandler {
-      await withCheckedContinuation { continuation in
-        source.setEventHandler { source.cancel() }
-        source.setCancelHandler { continuation.resume() }
-        source.activate()
-      }
-    } onCancel: {
-      source.cancel()
     }
   }
 
@@ -380,16 +411,21 @@ public final class KrunProcessIO: @unchecked Sendable {
 
   /// Joins any ongoing close and returns each lease after unlinking its socket.
   public func close() async {
+    await close(keepingHostHandles: false)
+  }
+
+  // A failed launch returns the same host streams to the registration for retry.
+  func close(keepingHostHandles: Bool) async {
     let task = closeLock.withLock {
       if let closing { return closing }
-      let task = Task { await releaseResources() }
+      let task = Task { await releaseResources(keepingHostHandles: keepingHostHandles) }
       closing = task
       return task
     }
     await task.value
   }
 
-  private func releaseResources() async {
+  private func releaseResources(keepingHostHandles: Bool) async {
     inputTask?.cancel()
     for task in outputTasks { task.cancel() }
     // A failed guest wait skips the normal drain. Finish any in-flight writes
@@ -402,9 +438,11 @@ public final class KrunProcessIO: @unchecked Sendable {
       handle.readabilityHandler = nil
       try? handle.close()
     }
-    for handle in hostHandles.compactMap({ $0 }) {
-      handle.readabilityHandler = nil
-      try? handle.close()
+    if !keepingHostHandles {
+      for handle in hostHandles.compactMap({ $0 }) {
+        handle.readabilityHandler = nil
+        try? handle.close()
+      }
     }
     await processLog?.close()
     for listener in listeners.compactMap({ $0 }) {

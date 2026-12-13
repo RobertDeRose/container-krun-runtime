@@ -41,7 +41,8 @@ public actor KrunRuntimeService {
   private var processes: [String: ProcessRecord] = [:]
   private var stopTask: Task<Void, Error>?
   private var retryStopOnMonitor = false
-  private var initWaitFinished = false
+  private var initWait: Task<ExitStatus, Error>?
+  private var confirmedInitExit: ExitStatus?
   private var stopTimer: Task<Void, Error>?
   private var network: KrunNetworkResources?
   private var lifecycleStartedAt: ContinuousClock.Instant?
@@ -154,7 +155,7 @@ public actor KrunRuntimeService {
   func registerContainer(_ config: ContainerConfiguration, stdio: [FileHandle?]) {
     self.config = config
     retryStopOnMonitor = false
-    initWaitFinished = false
+    confirmedInitExit = nil
     processes = [config.id: .registered(config.initProcess, stdio)]
     state = .booted
   }
@@ -241,6 +242,7 @@ public actor KrunRuntimeService {
     )
     let processAgent: Vminitd
     do {
+      try Task.checkCancellation()
       processAgent = try await controller.dialAgent()
       KrunLifecycleTrace.mark(
         log,
@@ -249,11 +251,12 @@ public actor KrunRuntimeService {
         metadata: ["process_id": "\(id)"]
       )
     } catch {
-      await io.close()
+      await io.close(keepingHostHandles: true)
       throw error
     }
     var processCreated = false
     do {
+      try Task.checkCancellation()
       let spec = try KrunSpecBuilder.make(
         container: containerConfig,
         process: configuration,
@@ -304,7 +307,7 @@ public actor KrunRuntimeService {
       if processCreated {
         try? await processAgent.deleteProcess(id: id, containerID: containerConfig.id)
       }
-      await io.close()
+      await io.close(keepingHostHandles: true)
       try? await processAgent.close()
       throw error
     }
@@ -316,18 +319,21 @@ public actor KrunRuntimeService {
     id: String, containerID: String, agent: any KrunProcessAgent, io: KrunProcessIO
   ) {
     let isInit = id == containerID
+    let guestWait = Task {
+      try await agent.waitProcess(id: id, containerID: containerID, timeoutInSeconds: nil)
+    }
+    if isInit { initWait = guestWait }
     let wait = Task {
-      let result: Result<ExitStatus, Error>
-      do {
-        let status = try await agent.waitProcess(id: id, containerID: containerID, timeoutInSeconds: nil)
-        result = .success(status)
-      } catch {
-        result = .failure(error)
+      var result = await withTaskCancellationHandler {
+        await guestWait.result
+      } onCancel: {
+        guestWait.cancel()
       }
       if isInit {
         // The grace period ends at guest exit, before output drains.
-        initWaitFinished = true
+        initWait = nil
         stopTimer?.cancel()
+        if let confirmedInitExit { result = .success(confirmedInitExit) }
       }
       if case .success = result { await io.waitForOutput() }
       if !isInit && !Task.isCancelled {
@@ -545,13 +551,17 @@ public actor KrunRuntimeService {
   }
 
   func stopGuest(_ request: KrunStopRequest, id: String, agent: any KrunProcessAgent) async throws {
-    if case .starting(let start) = processes[id] { _ = await start.result }
+    if case .starting(let start) = processes[id] {
+      start.cancel()
+      _ = await start.result
+    }
     guard case .running(let monitor, let wait) = processes[id] else { return }
     do {
       if retryStopOnMonitor {
         try await retryStop(request, id: id, monitor: monitor)
       } else {
-        try await request.send(to: agent, id: id)
+        let status = try await request.send(to: agent, id: id)
+        confirmInitExit(status)
       }
     } catch let stopError {
       // A broken controller connection says nothing about the separate init
@@ -559,7 +569,8 @@ public actor KrunRuntimeService {
       for useMonitor in [!retryStopOnMonitor, retryStopOnMonitor] {
         let probe = useMonitor ? monitor : agent
         do {
-          _ = try await probe.waitProcess(id: id, containerID: id, timeoutInSeconds: 1)
+          let status = try await probe.waitProcess(id: id, containerID: id, timeoutInSeconds: 1)
+          confirmInitExit(status)
         } catch let error as ContainerizationError where error.code == .timeout {
           retryStopOnMonitor = useMonitor
           throw stopError
@@ -576,17 +587,25 @@ public actor KrunRuntimeService {
     _ = try await wait.value
   }
 
+  // A confirmed exit supersedes the monitor RPC. Its owner still drains output
+  // and publishes the status to current and future waiters.
+  private func confirmInitExit(_ status: ExitStatus) {
+    guard let initWait else { return }
+    confirmedInitExit = status
+    initWait.cancel()
+  }
+
   private func retryStop(_ request: KrunStopRequest, id: String, monitor: any KrunProcessAgent) async throws {
     // The original wait can close this connection before signalProcess returns.
     // Reuse that wait and enforce the grace period locally instead of issuing another RPC.
-    guard !initWaitFinished else { return }
+    guard initWait != nil else { return }
     try await monitor.signalProcess(id: id, containerID: id, signal: request.signal)
-    guard !initWaitFinished else { return }
+    guard initWait != nil else { return }
     let timer = Task { try await Task.sleep(for: .seconds(request.timeout)) }
     stopTimer = timer
     defer { stopTimer = nil }
     _ = await timer.result
-    if !initWaitFinished {
+    if initWait != nil {
       try await monitor.signalProcess(id: id, containerID: id, signal: Signal.kill.rawValue)
     }
   }
@@ -817,8 +836,8 @@ public actor KrunRuntimeService {
     portPool = nil
     copyPortPool = nil
 
-    // No new starts can enter while stopping. Let existing starts transfer
-    // ownership before cancelling outstanding exec waits.
+    // A pending start may still be waiting for a guest stdio connection.
+    for case .starting(let start) in processes.values { start.cancel() }
     for case .starting(let start) in processes.values { _ = await start.result }
     for (id, record) in processes {
       switch record {
@@ -897,13 +916,13 @@ struct KrunStopRequest: Sendable {
     timeout = Int64(options.timeoutInSeconds)
   }
 
-  func send(to agent: any KrunProcessAgent, id: String) async throws {
+  func send(to agent: any KrunProcessAgent, id: String) async throws -> ExitStatus {
     try await agent.signalProcess(id: id, containerID: id, signal: signal)
     do {
-      _ = try await agent.waitProcess(id: id, containerID: id, timeoutInSeconds: timeout)
+      return try await agent.waitProcess(id: id, containerID: id, timeoutInSeconds: timeout)
     } catch let error as ContainerizationError where error.code == .timeout {
       try await agent.signalProcess(id: id, containerID: id, signal: Signal.kill.rawValue)
-      _ = try await agent.waitProcess(id: id, containerID: id, timeoutInSeconds: nil)
+      return try await agent.waitProcess(id: id, containerID: id, timeoutInSeconds: nil)
     }
   }
 }

@@ -117,10 +117,12 @@ mappings on demand and opens listeners before issuing guest RPCs.
 | `0x10000060` through `0x10000067` | Eight independent copy channels |
 | From `0x10000068` | One mapping per published Unix socket or active SSH agent relay |
 
-Process start waits for guest stream connections. Stdin forwarding begins after
-guest start so the pipe has a reader. Terminal output is merged. Attached init
-output also goes to the serialized bundle log used by `container logs`. Detached
-init still receives output mappings for that log.
+Process start waits for guest stream connections. The registration owns the
+host handles until launch succeeds. A failed attempt releases its listeners,
+guest connections and leases so a retry can use the same host handles.
+Stdin forwarding begins after guest start so the pipe has a reader. Terminal
+output is merged. Attached init output also goes to the serialized bundle log
+used by `container logs`. Detached init still receives output mappings for that log.
 
 Copy uses the VM connection for control and rotates released data mappings to
 give old libkrun proxies time to expire. Copy-out first obtains file metadata
@@ -142,9 +144,12 @@ Stop validates its options and signal before claiming the operation. Concurrent
 stops join the same task. A running init receives the requested signal, its
 configured default, or SIGTERM. A grace-period timeout triggers SIGKILL.
 
-The controller and init monitor have independent connections. If a stop RPC
-fails, the runtime checks for exit on the other connection first. A bounded
-wait that times out leaves init under observation and selects that connection
+The controller and init monitor have independent connections. When the
+controller confirms exit, the runtime keeps that status and cancels any
+redundant monitor RPC. The monitor still drains output and releases resources.
+
+If a stop RPC fails, the runtime checks for exit on the other connection
+first. A timeout leaves init under observation and selects that connection
 for the next stop. If init has exited or neither connection can reach it,
 teardown proceeds. The caller receives the original stop error.
 
@@ -154,14 +159,19 @@ the grace period locally. Once the wait finishes, draining output cannot
 trigger SIGKILL.
 
 Each successful process wait allows up to three seconds for output to drain.
-Nonblocking writes let shutdown cancel a relay even when the client stops
-reading. The process closes its connections and returns leases once, even
-after a failed wait. Only the result is retained for late waiters. Natural init exit
+Stdout and stderr share a writer that limits pending pipe data to
+`PIPE_BUF` bytes. Socket sends use per-call nonblocking mode. This keeps
+shutdown cancellable and preserves the blocking mode of descriptors the
+client retains. The process closes its connections and returns leases once,
+even after a failed wait.
+
+Only the result is retained for late waiters. Natural init exit
 starts the same cleanup as explicit stop. The process-owned wait can finish
 while public init waiters stay blocked until cleanup completes. An early reply
 could allow the API server to deregister the plugin during teardown.
 
-Cleanup settles pending starts and cancels remaining exec waits. It stops
+Stop cancels pending starts, including outstanding stdio accepts, and waits
+for their resources to be released. Cleanup cancels remaining exec waits. It stops
 relays, unmounts shares, volumes and root in reverse acquisition order, syncs
 the guest and deletes init. It then closes published ports, the guest agent
 and helper control channel, removes the launchd job and owned sockets, shuts

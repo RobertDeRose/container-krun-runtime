@@ -622,7 +622,7 @@ private func withBootedService(_ body: (KrunRuntimeService) async throws -> Void
 }
 
 private actor ProcessAgent: KrunProcessAgent {
-  enum Behavior { case running, rejectSignal, failedWait, disconnected, exit }
+  enum Behavior { case running, rejectSignal, exitBeforeSignal, failedWait, disconnected, exit }
   private var behavior: Behavior
   private(set) var signals: [Int32] = []
   private(set) var closes = 0
@@ -636,9 +636,13 @@ private actor ProcessAgent: KrunProcessAgent {
     self.exitSignal = exitSignal
   }
 
+  func releaseWait() { exit.continuation.finish() }
+
   func signalProcess(id: String, containerID: String?, signal: Int32) async throws {
     signals.append(signal)
-    if behavior == .rejectSignal || behavior == .disconnected { throw FixtureError.failure }
+    if behavior == .rejectSignal || behavior == .disconnected || behavior == .exitBeforeSignal {
+      throw FixtureError.failure
+    }
     if behavior == .running && signal == exitSignal {
       behavior = .exit
       exit.continuation.finish()
@@ -661,7 +665,7 @@ private actor ProcessAgent: KrunProcessAgent {
       throw ContainerizationError(.timeout, message: "still running")
     case .failedWait:
       throw FixtureError.failure
-    case .exit:
+    case .exit, .exitBeforeSignal:
       break
     }
     return .init(exitCode: 42)
@@ -719,37 +723,80 @@ private func stopRetrySurvivesMonitorClose(_ failure: ProcessAgent.Behavior, exi
 }
 
 @Test(arguments: [false, true])
+func confirmedInitExitReleasesSilentMonitor(signalFailed: Bool) async throws {
+  try await withBootedService { service in
+    let monitor = ProcessAgent(.disconnected)
+    let controller = ProcessAgent(signalFailed ? .exitBeforeSignal : .exit)
+    let io = try await KrunProcessIO.prepare(hostHandles: [], terminal: false, pool: .init(entries: []))
+    await service.monitorProcess(id: "init", containerID: "init", agent: monitor, io: io)
+    let request = try KrunStopRequest(options: .default, defaultSignal: nil)
+    let watchdog = Task {
+      do { try await Task.sleep(for: .seconds(2)) } catch { return }
+      Issue.record("stop still needs a second exit reply")
+      await monitor.releaseWait()
+    }
+    defer { watchdog.cancel() }
+    let stop = await service.beginStop {
+      try await service.stopGuest(request, id: "init", agent: controller)
+    }
+    if signalFailed {
+      await #expect(throws: FixtureError.self) { try await stop.value }
+    } else {
+      try await stop.value
+    }
+    #expect(await service.state == .stopped)
+    #expect(try await service.waitForProcess("init").exitCode == 42)
+    #expect(await monitor.closes == 1)
+  }
+}
+
+@Test(arguments: [false, true])
 func stoppedExecReleasesBlockedOutputAndKeepsItsStatus(readerResumes: Bool) async throws {
   try await withBootedService { service in
     let pipe = Pipe()
-    let entry = KrunSocketLayout.IOEntry(port: 123, path: "/tmp/ckr-\(UUID().uuidString)")
-    let pool = KrunPortPool(entries: [entry])
+    let retained = pipe.fileHandleForWriting
+    let fd = retained.fileDescriptor
+    let flags = fcntl(fd, F_GETFL) & O_NONBLOCK
+    let entries = [UInt32(123), 124].map {
+      KrunSocketLayout.IOEntry(port: $0, path: "/tmp/ckr-\(UUID().uuidString)")
+    }
+    let pool = KrunPortPool(entries: entries)
+    let writers = try entries.map { _ in
+      let copy = dup(fd)
+      try #require(copy >= 0)
+      return FileHandle(fileDescriptor: copy, closeOnDealloc: true)
+    }
     let io = try await KrunProcessIO.prepare(
-      hostHandles: [nil, pipe.fileHandleForWriting], terminal: false, pool: pool
+      hostHandles: [nil, writers[0], writers[1]], terminal: false, pool: pool
     )
-    let guest = FileHandle(
-      fileDescriptor: try KrunVMMControlChannel.connect(path: entry.path), closeOnDealloc: true
-    )
+    let guests = try entries.map {
+      FileHandle(fileDescriptor: try KrunVMMControlChannel.connect(path: $0.path), closeOnDealloc: true)
+    }
     try await io.waitForGuestConnections()
     io.startOutputRelays()
-    // The attached client stops reading while the exec writes more than a pipe can buffer.
+    // Both relays share one pipe while the client stops reading.
     let payload = Data(repeating: 65, count: 256 * 1024)
-    try guest.write(contentsOf: payload)
-    try guest.close()
+    for guest in guests {
+      try guest.write(contentsOf: payload)
+      try guest.close()
+    }
     var readable = pollfd(fd: pipe.fileHandleForReading.fileDescriptor, events: Int16(POLLIN), revents: 0)
     try #require(poll(&readable, 1, 1000) == 1)
+    #expect(fcntl(fd, F_GETFL) & O_NONBLOCK == flags)
+    if readerResumes { try retained.close() }
 
     let agent = ProcessAgent(.exit)
     await service.monitorProcess(id: "exec", containerID: "init", agent: agent, io: io)
     if readerResumes {
       let reader = Task.detached { try pipe.fileHandleForReading.readToEnd() }
       #expect(try await service.waitForProcess("exec").exitCode == 42)
-      #expect(try await reader.value == payload)
+      #expect(try await reader.value == payload + payload)
     }
     // Rescue a stalled relay so a failed assertion cannot hang the test runner.
     let watchdog = Task {
       do { try await Task.sleep(for: .seconds(2)) } catch { return }
       Issue.record("stop waited for the attached output reader")
+      try? retained.close()
       _ = try? pipe.fileHandleForReading.readToEnd()
     }
     try await service.beginStop {}.value
@@ -757,7 +804,11 @@ func stoppedExecReleasesBlockedOutputAndKeepsItsStatus(readerResumes: Bool) asyn
     await watchdog.value
     #expect(await service.state == .stopped)
     #expect(try await service.waitForProcess("exec").exitCode == 42)
-    #expect(try await pool.take(1).first?.port == entry.port)
+    if !readerResumes {
+      #expect(fcntl(fd, F_GETFL) & O_NONBLOCK == flags)
+      try retained.close()
+    }
+    #expect(try await pool.take(2).map(\.port) == entries.map(\.port))
   }
 }
 
