@@ -1,5 +1,4 @@
 import ContainerAPIClient
-import ContainerNetworkClient
 import ContainerResource
 import ContainerRuntimeClient
 import ContainerXPC
@@ -8,11 +7,10 @@ import ContainerizationError
 import Foundation
 import KrunVMMProtocol
 import Logging
-import NIOCore
-import SocketForwarder
 
-
+/// Serializes Apple runtime requests and owns one sandbox's lifecycle.
 public actor KrunRuntimeService {
+  /// The service phase used to admit requests and report sandbox status.
   public enum State: Sendable, Equatable {
     case created
     case booted
@@ -22,14 +20,11 @@ public actor KrunRuntimeService {
     case shuttingDown
   }
 
-  private struct ProcessRecord {
-    let configuration: ProcessConfiguration
-    let hostStdio: [FileHandle?]
-    var agent: Vminitd?
-    var io: KrunProcessIO?
-    var waitTask: Task<ExitStatus, Error>?
-    var exitStatus: ExitStatus?
-    var started = false
+  private enum ProcessRecord {
+    case registered(ProcessConfiguration, [FileHandle?])
+    case starting(Task<Void, Error>)
+    case running(any KrunProcessAgent, Task<ExitStatus, Error>)
+    case completed(Result<ExitStatus, Error>)
   }
 
   private let root: URL
@@ -37,18 +32,28 @@ public actor KrunRuntimeService {
   private let log: Logger
   private let helperPath: String
 
-  private var state: State = .created
+  private(set) var state: State = .created
+  private var bootstrapping = false
   private var vm: KrunVMController?
   private var config: ContainerConfiguration?
   private var portPool: KrunPortPool?
   private var copyPortPool: KrunPortPool?
   private var processes: [String: ProcessRecord] = [:]
-  private var stopWaiters: [CheckedContinuation<Void, Never>] = []
-  private var networkSessions: [XPCClientSession] = []
-  private var networkAttachments: [Attachment] = []
-  private var socketForwarders: [SocketForwarderResult] = []
+  private var stopTask: Task<Void, Error>?
+  private var retryStopOnMonitor = false
+  private var initWait: Task<ExitStatus, Error>?
+  private var stopRequest: Task<StopOutcome, Never>?
+  private var recoveryAgent: (any KrunProcessAgent)?
+  private var network: KrunNetworkResources?
   private var lifecycleStartedAt: ContinuousClock.Instant?
 
+  /// Creates a service without allocating a VM or opening guest streams.
+  ///
+  /// - Parameters:
+  ///   - root: The runtime configuration or existing bundle directory.
+  ///   - connection: The XPC connection used to create client endpoints.
+  ///   - helperPath: The bundled helper for guests without networking.
+  ///   - log: Destination for service and lifecycle diagnostics.
   public init(
     root: URL,
     connection: xpc_connection_t,
@@ -61,6 +66,7 @@ public actor KrunRuntimeService {
     self.log = log
   }
 
+  /// Returns an endpoint for another runtime client on this connection.
   @Sendable
   public func createEndpoint(_ message: XPCMessage) async throws -> XPCMessage {
     let endpoint = xpc_endpoint_create(connection)
@@ -69,13 +75,18 @@ public actor KrunRuntimeService {
     return reply
   }
 
+  /// Boots the VM and registers init without starting the workload.
+  ///
+  /// - Throws: An error if the service is busy or resource preparation fails.
   @Sendable
   public func bootstrap(_ message: XPCMessage) async throws -> XPCMessage {
-    guard state == .created || state == .stopped else {
+    guard !bootstrapping, state == .created || state == .stopped else {
       throw ContainerizationError(
         .invalidState, message: "runtime is not in a bootstrappable state")
     }
 
+    bootstrapping = true
+    defer { bootstrapping = false }
     let startedAt = ContinuousClock.now
     lifecycleStartedAt = startedAt
     KrunLifecycleTrace.mark(log, startedAt: startedAt, event: "bootstrap start")
@@ -86,7 +97,8 @@ public actor KrunRuntimeService {
     try Self.prepareContainerLog(bundle.containerLog)
     let containerConfig = try bundle.configuration
     try KrunFeatureGate.validate(containerConfig)
-    let networkResources = try await prepareNetworking(
+    var networkResources = try await KrunNetworkResources.allocate(
+      log: log,
       config: containerConfig,
       networkInfos: networkInfos,
       startedAt: startedAt
@@ -103,19 +115,17 @@ public actor KrunRuntimeService {
         log: log
       )
     } catch {
-      for session in networkResources.sessions { session.close() }
+      networkResources.release()
       throw error
     }
-    let forwarders: [SocketForwarderResult]
     do {
-      forwarders = try await startSocketForwarders(
-        attachment: networkResources.attachments.first,
+      try await networkResources.startForwarders(
         publishedPorts: containerConfig.publishedPorts,
         eventLoopGroup: controller.eventLoopGroup
       )
     } catch {
       await controller.shutdownGuest()
-      for session in networkResources.sessions { session.close() }
+      networkResources.release()
       throw error
     }
 
@@ -134,23 +144,24 @@ public actor KrunRuntimeService {
     // Register the init process metadata here, but defer OCI process creation and
     // stdio/vsock setup until the API server invokes startProcess().
     self.vm = controller
-    self.config = containerConfig
     self.portPool = pool
     self.copyPortPool = copyPool
-    self.networkSessions = networkResources.sessions
-    self.networkAttachments = networkResources.attachments
-    self.socketForwarders = forwarders
-    self.processes = [
-      containerConfig.id: ProcessRecord(
-        configuration: containerConfig.initProcess,
-        hostStdio: stdio
-      )
-    ]
-    self.state = .booted
+    self.network = networkResources
+    registerContainer(containerConfig, stdio: stdio)
     KrunLifecycleTrace.mark(log, startedAt: startedAt, event: "bootstrap reply")
     return message.reply()
   }
 
+  func registerContainer(_ config: ContainerConfiguration, stdio: [FileHandle?]) {
+    self.config = config
+    retryStopOnMonitor = false
+    processes = [config.id: .registered(config.initProcess, stdio)]
+    state = .booted
+  }
+
+  /// Registers an exec request and its host handles for a later start.
+  ///
+  /// - Throws: An error for an invalid state, duplicate ID or malformed request.
   @Sendable
   public func createProcess(_ message: XPCMessage) async throws -> XPCMessage {
     guard state == .running || state == .booted else {
@@ -162,13 +173,13 @@ public actor KrunRuntimeService {
     }
     let processConfig = try message.processConfiguration()
     let stdio = message.stdioHandles()
-    processes[id] = ProcessRecord(
-      configuration: processConfig,
-      hostStdio: stdio
-    )
+    processes[id] = .registered(processConfig, stdio)
     return message.reply()
   }
 
+  /// Creates and starts a registered process, joining a concurrent start.
+  ///
+  /// - Throws: An error if registration, stream preparation or guest startup fails.
   @Sendable
   public func startProcess(_ message: XPCMessage) async throws -> XPCMessage {
     let id = try message.id()
@@ -179,21 +190,46 @@ public actor KrunRuntimeService {
       event: "startProcess start",
       metadata: ["process_id": "\(id)"]
     )
-    guard let controller = vm, let containerConfig = config, let pool = portPool else {
+    guard state == .booted || state == .running, let controller = vm,
+      let containerConfig = config, let pool = portPool
+    else {
       throw ContainerizationError(.invalidState, message: "runtime is not booted")
     }
-    guard var record = processes[id] else {
+    switch processes[id] {
+    case .registered(let configuration, let stdio):
+      let start = Task {
+        do {
+          try await launchProcess(
+            id: id, configuration: configuration, stdio: stdio, controller: controller,
+            containerConfig: containerConfig, pool: pool, startedAt: startedAt
+          )
+        } catch {
+          processes[id] = .registered(configuration, stdio)
+          throw error
+        }
+      }
+      processes[id] = .starting(start)
+      try await start.value
+    case .starting(let start):
+      try await start.value
+    case .running, .completed:
+      break
+    case nil:
       throw ContainerizationError(.notFound, message: "process \(id) is not registered")
     }
-    guard !record.started else {
-      return message.reply()
-    }
+    return message.reply()
+  }
 
+  private func launchProcess(
+    id: String, configuration: ProcessConfiguration, stdio: [FileHandle?],
+    controller: KrunVMController, containerConfig: ContainerConfiguration,
+    pool: KrunPortPool, startedAt: ContinuousClock.Instant
+  ) async throws {
     let isInit = id == containerConfig.id
     let processLog = isInit ? try KrunProcessLog(path: controller.bundle.containerLog) : nil
     let io = try await KrunProcessIO.prepare(
-      hostHandles: record.hostStdio,
-      terminal: record.configuration.terminal,
+      hostHandles: stdio,
+      terminal: configuration.terminal,
       pool: pool,
       processLog: processLog
     )
@@ -205,6 +241,7 @@ public actor KrunRuntimeService {
     )
     let processAgent: Vminitd
     do {
+      try Task.checkCancellation()
       processAgent = try await controller.dialAgent()
       KrunLifecycleTrace.mark(
         log,
@@ -213,18 +250,16 @@ public actor KrunRuntimeService {
         metadata: ["process_id": "\(id)"]
       )
     } catch {
-      await io.close()
+      await io.close(keepingHostHandles: true)
       throw error
     }
     var processCreated = false
     do {
+      try Task.checkCancellation()
       let spec = try KrunSpecBuilder.make(
         container: containerConfig,
-        process: record.configuration,
-        rootPath: controller.rootPath,
-        volumeAttachments: controller.volumeAttachments,
-        virtioFSShares: controller.virtioFSShares,
-        socketMounts: controller.socketMounts,
+        process: configuration,
+        paths: controller.paths,
         wrapWithInit: isInit && containerConfig.useInit
       )
       KrunLifecycleTrace.mark(
@@ -268,34 +303,96 @@ public actor KrunRuntimeService {
       if processCreated {
         try? await processAgent.deleteProcess(id: id, containerID: containerConfig.id)
       }
-      await io.close()
+      await io.close(keepingHostHandles: true)
       try? await processAgent.close()
       throw error
     }
-    record.agent = processAgent
-    record.io = io
     io.startRelays(agent: processAgent, id: id, containerID: containerConfig.id)
-    let containerID = containerConfig.id
-    record.waitTask = Task {
-      let status: ExitStatus
-      do {
-        status = try await processAgent.waitProcess(id: id, containerID: containerID)
-      } catch {
-        await self.failProcessWait(id: id)
-        throw error
-      }
-      await io.waitForOutput()
-      await self.finalizeProcessExit(id: id, status: status)
-      return status
-    }
-    record.started = true
-    processes[id] = record
-    if isInit {
-      state = .running
-    }
-    return message.reply()
+    monitorProcess(id: id, containerID: containerConfig.id, agent: processAgent, io: io)
   }
 
+  func monitorProcess(
+    id: String, containerID: String, agent: any KrunProcessAgent, io: KrunProcessIO
+  ) {
+    let isInit = id == containerID
+    let rpc = Task {
+      try await agent.waitProcess(id: id, containerID: containerID, timeoutInSeconds: nil)
+    }
+    if isInit { initWait = rpc }
+    let wait = Task {
+      let result = await observeExit(id: id, isInit: isInit, initial: rpc)
+      if case .success = result { await io.waitForOutput() }
+      if !isInit && !Task.isCancelled {
+        try? await agent.deleteProcess(id: id, containerID: containerID)
+      }
+      await io.close()
+      try? await agent.close()
+      recordExit(id, result: result)
+      return try result.get()
+    }
+    processes[id] = .running(agent, wait)
+    if isInit && state == .booted { state = .running }
+  }
+
+  // Keep a single waiter and one set of streams across a rejected stop. Only
+  // the outstanding RPC changes when observation moves to the VM connection.
+  private func observeExit(
+    id: String, isInit: Bool, initial: Task<ExitStatus, Error>
+  ) async -> Result<ExitStatus, Error> {
+    defer {
+      if isInit {
+        initWait = nil
+        recoveryAgent = nil
+      }
+    }
+    var pending = initial
+    while true {
+      let rpc = pending
+      let result = await withTaskCancellationHandler {
+        await rpc.result
+      } onCancel: {
+        rpc.cancel()
+      }
+      guard isInit else { return result }
+      if case .success = result {
+        // Retire a pending signal or wait before draining output.
+        stopRequest?.cancel()
+        return result
+      }
+      if let stopRequest {
+        switch await stopRequest.value {
+        case .confirmed(let status, _):
+          return .success(status)
+        case .rejected:
+          break
+        case .observed, .unreachable:
+          return result
+        }
+      }
+      // The rejection can precede or follow loss of the original monitor.
+      // Use each probe once. A transport failure needs a fresh stop decision.
+      guard let recoveryAgent, !Task.isCancelled else { return result }
+      self.recoveryAgent = nil
+      pending = Task {
+        while true {
+          do {
+            return try await recoveryAgent.waitProcess(id: id, containerID: id, timeoutInSeconds: nil)
+          } catch let error as ContainerizationError where error.code == .timeout {
+            // A timeout on the replacement channel still leaves exit unknown.
+            try await Task.sleep(for: .milliseconds(100))
+          }
+        }
+      }
+      initWait = pending
+      if case .running(_, let wait) = processes[id] {
+        processes[id] = .running(recoveryAgent, wait)
+      }
+    }
+  }
+
+  /// Reports the sandbox phase and exposes live attachments while running.
+  ///
+  /// - Throws: An encoding error if the snapshot cannot be serialized.
   @Sendable
   public func stateSnapshot(_ message: XPCMessage) async throws -> XPCMessage {
     let runtimeStatus: RuntimeStatus
@@ -314,13 +411,13 @@ public actor KrunRuntimeService {
         ContainerSnapshot(
           configuration: config,
           status: .running,
-          networks: networkAttachments
+          networks: network?.attachments ?? []
         )
       ]
     }
     let snapshot = SandboxSnapshot(
       status: runtimeStatus,
-      networks: runtimeStatus == .running ? networkAttachments : [],
+      networks: runtimeStatus == .running ? network?.attachments ?? [] : [],
       containers: containers
     )
     let reply = message.reply()
@@ -328,6 +425,9 @@ public actor KrunRuntimeService {
     return reply
   }
 
+  /// Returns the cached exit code and time after output drain and init teardown.
+  ///
+  /// - Throws: An error for unknown or unstarted processes, or a failed guest wait.
   @Sendable
   public func wait(_ message: XPCMessage) async throws -> XPCMessage {
     let id = try message.id()
@@ -338,6 +438,9 @@ public actor KrunRuntimeService {
     return reply
   }
 
+  /// Signals a running process and waits for completion on SIGKILL.
+  ///
+  /// - Throws: An error for invalid input, an inactive process or a failed guest RPC.
   @Sendable
   public func kill(_ message: XPCMessage) async throws -> XPCMessage {
     guard state == .running else {
@@ -351,7 +454,7 @@ public actor KrunRuntimeService {
     guard let config else {
       throw ContainerizationError(.invalidState, message: "runtime is not booted")
     }
-    guard let agent = processes[id]?.agent, processes[id]?.started == true else {
+    guard case .running(let agent, _) = processes[id] else {
       throw ContainerizationError(.invalidState, message: "process \(id) is not started")
     }
     try await agent.signalProcess(
@@ -362,6 +465,9 @@ public actor KrunRuntimeService {
     return message.reply()
   }
 
+  /// Applies the requested terminal columns and rows to a running process.
+  ///
+  /// - Throws: An error for an inactive process or a failed resize RPC.
   @Sendable
   public func resize(_ message: XPCMessage) async throws -> XPCMessage {
     let requestStartedAt = ContinuousClock.now
@@ -385,7 +491,7 @@ public actor KrunRuntimeService {
         throw ContainerizationError(.invalidState, message: "runtime is not booted")
       }
       metadata["container_id"] = "\(config.id)"
-      guard let agent = processes[id]?.agent else {
+      guard case .running(let agent, _) = processes[id] else {
         throw ContainerizationError(.invalidState, message: "process \(id) is not started")
       }
       KrunLifecycleTrace.mark(log, startedAt: startedAt, event: "resize RPC start", metadata: metadata)
@@ -406,6 +512,9 @@ public actor KrunRuntimeService {
     }
   }
 
+  /// Returns guest CPU, memory, network, disk and process counters.
+  ///
+  /// - Throws: An error if the VM is absent, collection fails or encoding fails.
   @Sendable
   public func statistics(_ message: XPCMessage) async throws -> XPCMessage {
     guard let controller = vm, let config else {
@@ -432,52 +541,146 @@ public actor KrunRuntimeService {
     return reply
   }
 
+  /// Signals init, escalates on timeout and joins shared VM cleanup.
+  ///
+  /// - Throws: An error for invalid options or a failed signal or wait operation.
   @Sendable
   public func stop(_ message: XPCMessage) async throws -> XPCMessage {
-    guard state == .running || state == .booted else {
-      return message.reply()
-    }
-    state = .stopping
-    let options = try message.stopOptions()
-    guard let config else {
-      throw ContainerizationError(.invalidState, message: "runtime has no container configuration")
-    }
-
-    if processes[config.id]?.started == true, let controller = vm {
-      let signal = try Signal(options.signal ?? config.stopSignal ?? "SIGTERM")
-      try await controller.agent.signalProcess(
-        id: config.id, containerID: config.id, signal: signal.rawValue)
-      do {
-        _ = try await controller.agent.waitProcess(
-          id: config.id,
-          containerID: config.id,
-          timeoutInSeconds: Int64(options.timeoutInSeconds)
-        )
-      } catch let error as ContainerizationError where error.code == .timeout {
-        try await controller.agent.signalProcess(
-          id: config.id, containerID: config.id, signal: Signal.kill.rawValue)
-        _ = try await controller.agent.waitProcess(id: config.id, containerID: config.id)
-      }
-      // Let the process-owned wait task drain stdout/stderr into live handles and
-      // the persistent bundle log before VM cleanup closes the stdio mappings.
-      if let waitTask = processes[config.id]?.waitTask {
-        _ = try? await waitTask.value
-      }
-    }
-    await cleanupContainer()
+    try await handleStop(message)
     return message.reply()
   }
 
+  func handleStop(_ message: XPCMessage) async throws {
+    guard !bootstrapping else {
+      throw ContainerizationError(.invalidState, message: "cannot stop while bootstrapping")
+    }
+    if let stopTask {
+      try await stopTask.value
+    } else if state == .running || state == .booted {
+      let request = try KrunStopRequest(options: message.stopOptions(), defaultSignal: config?.stopSignal)
+      let controller = vm
+      try await beginStop {
+        if let controller {
+          try await self.stopGuest(request, id: controller.id, agent: controller.agent)
+        }
+      }.value
+    }
+  }
+
+  // Claim ownership before the first suspension. The process waiter never joins
+  // this task itself, since stopGuest must be able to await its output drain.
+  @discardableResult
+  func beginStop(_ operation: @escaping @Sendable () async throws -> Void) -> Task<Void, Error> {
+    if let stopTask { return stopTask }
+    state = .stopping
+    let task = Task {
+      defer { stopTask = nil }
+      do {
+        try await operation()
+      } catch {
+        // A rejected signal can leave a healthy init available for another stop.
+        if let id = config?.id, case .running = processes[id] {
+          state = .running
+        } else {
+          await cleanupContainer()
+        }
+        throw error
+      }
+      await cleanupContainer()
+    }
+    stopTask = task
+    return task
+  }
+
+  func stopGuest(_ request: KrunStopRequest, id: String, agent: any KrunProcessAgent) async throws {
+    if case .starting(let start) = processes[id] {
+      start.cancel()
+      _ = await start.result
+    }
+    guard case .running(let monitor, let wait) = processes[id] else { return }
+    // If the monitor is already draining, there is nothing left to signal.
+    guard initWait != nil else {
+      _ = try await wait.value
+      return
+    }
+    // Share only the RPCs. The monitor owns output drain and must never
+    // wait for the outer stop task, which joins the monitor below.
+    let response = Task { await sendStop(request, id: id, agent: agent, monitor: monitor) }
+    stopRequest = response
+    defer { stopRequest = nil }
+    switch await response.value {
+    case .confirmed(_, let signalError):
+      initWait?.cancel()
+      if let signalError {
+        _ = await wait.result
+        throw signalError
+      }
+    case .observed:
+      break
+    case .rejected(let error):
+      if initWait == nil { _ = await wait.result }
+      throw error
+    case .unreachable(let error):
+      wait.cancel()
+      _ = await wait.result
+      throw error
+    }
+    _ = try await wait.value
+  }
+
+  private enum StopOutcome {
+    case confirmed(ExitStatus, signalError: (any Error)?)
+    case observed
+    case rejected(any Error)
+    case unreachable(any Error)
+  }
+
+  private func sendStop(
+    _ request: KrunStopRequest, id: String, agent: any KrunProcessAgent, monitor: any KrunProcessAgent
+  ) async -> StopOutcome {
+    let useMonitor = retryStopOnMonitor
+    do {
+      let status = try await request.send(to: useMonitor ? monitor : agent, id: id, reuseWait: useMonitor)
+      return .confirmed(status, signalError: nil)
+    } catch let stopError {
+      // Only a confirmed monitor exit cancels this task.
+      if Task.isCancelled { return .observed }
+      for probeMonitor in [!useMonitor, useMonitor] {
+        let probe = probeMonitor ? monitor : agent
+        do {
+          let status = try await probe.waitProcess(id: id, containerID: id, timeoutInSeconds: 1)
+          return .confirmed(status, signalError: stopError)
+        } catch {
+          if Task.isCancelled { return .rejected(stopError) }
+          if let error = error as? ContainerizationError, error.code == .timeout {
+            retryStopOnMonitor = probeMonitor
+            recoveryAgent = probe
+            return .rejected(stopError)
+          }
+        }
+      }
+      return .unreachable(stopError)
+    }
+  }
+
+  /// Joins any pending stop before marking the service ready for termination.
+  ///
+  /// - Throws: An invalid-state error if a booted or running VM remains.
   @Sendable
   public func shutdown(_ message: XPCMessage) async throws -> XPCMessage {
-    guard state == .created || state == .stopped || state == .stopping else {
+    _ = await stopTask?.result
+    guard !bootstrapping, state == .created || state == .stopped else {
       throw ContainerizationError(.invalidState, message: "cannot shutdown a running container")
     }
     state = .shuttingDown
     return message.reply()
   }
 
-  @Sendable public func dial(_ message: XPCMessage) async throws -> XPCMessage {
+  /// Returns a descriptor for a new connection to a guest vsock listener.
+  ///
+  /// - Throws: An error if the VM, requested port or helper connection is unavailable.
+  @Sendable
+  public func dial(_ message: XPCMessage) async throws -> XPCMessage {
     guard state == .running || state == .booted else {
       throw ContainerizationError(.invalidState, message: "cannot dial: container is not running")
     }
@@ -495,58 +698,58 @@ public actor KrunRuntimeService {
     return reply
   }
 
+  /// Transfers a host file or directory to its final writable guest mount.
+  ///
+  /// - Throws: An error for invalid paths, read-only targets or transfer failures.
   @Sendable
   public func copyIn(_ message: XPCMessage) async throws -> XPCMessage {
-    guard state == .running || state == .booted else {
-      throw ContainerizationError(.invalidState, message: "cannot copyIn: container is not running")
-    }
-    guard let controller = vm, let copyPool = copyPortPool else {
-      throw ContainerizationError(.invalidState, message: "runtime is not booted")
-    }
-    guard let sourcePath = message.string(key: RuntimeKeys.sourcePath.rawValue) else {
-      throw ContainerizationError(.invalidArgument, message: "no source path supplied for copyIn")
-    }
-    guard let destinationPath = message.string(key: RuntimeKeys.destinationPath.rawValue) else {
-      throw ContainerizationError(.invalidArgument, message: "no destination path supplied for copyIn")
-    }
-
+    let (controller, copyPool, source, destination) = try copyRequest(message)
     try await KrunCopyOperations.copyIn(
       controller: controller,
       pool: copyPool,
-      source: URL(fileURLWithPath: sourcePath),
-      destination: URL(fileURLWithPath: destinationPath),
+      source: source,
+      destination: destination,
       mode: UInt32(message.uint64(key: RuntimeKeys.fileMode.rawValue)),
       createParents: message.bool(key: RuntimeKeys.createParents.rawValue)
     )
     return message.reply()
   }
 
+  /// Streams a guest file or directory to a host destination.
+  ///
+  /// - Throws: An error if the source is inaccessible or the transfer fails.
   @Sendable
   public func copyOut(_ message: XPCMessage) async throws -> XPCMessage {
-    guard state == .running || state == .booted else {
-      throw ContainerizationError(.invalidState, message: "cannot copyOut: container is not running")
-    }
-    guard let controller = vm, let copyPool = copyPortPool else {
-      throw ContainerizationError(.invalidState, message: "runtime is not booted")
-    }
-    guard let sourcePath = message.string(key: RuntimeKeys.sourcePath.rawValue) else {
-      throw ContainerizationError(.invalidArgument, message: "no source path supplied for copyOut")
-    }
-    guard let destinationPath = message.string(key: RuntimeKeys.destinationPath.rawValue) else {
-      throw ContainerizationError(.invalidArgument, message: "no destination path supplied for copyOut")
-    }
-
+    let (controller, copyPool, source, destination) = try copyRequest(message)
     try await KrunCopyOperations.copyOut(
       controller: controller,
       pool: copyPool,
-      source: URL(fileURLWithPath: sourcePath),
-      destination: URL(fileURLWithPath: destinationPath),
+      source: source,
+      destination: destination,
       createParents: message.bool(key: RuntimeKeys.createParents.rawValue)
     )
     return message.reply()
   }
 
+  private func copyRequest(_ message: XPCMessage) throws -> (KrunVMController, KrunPortPool, URL, URL) {
+    guard state == .running || state == .booted else {
+      throw ContainerizationError(.invalidState, message: "cannot copy: container is not running")
+    }
+    guard let controller = vm, let copyPool = copyPortPool else {
+      throw ContainerizationError(.invalidState, message: "runtime is not booted")
+    }
+    guard let sourcePath = message.string(key: RuntimeKeys.sourcePath.rawValue) else {
+      throw ContainerizationError(.invalidArgument, message: "no source path supplied for copy")
+    }
+    guard let destinationPath = message.string(key: RuntimeKeys.destinationPath.rawValue) else {
+      throw ContainerizationError(.invalidArgument, message: "no destination path supplied for copy")
+    }
+    return (controller, copyPool, URL(fileURLWithPath: sourcePath), URL(fileURLWithPath: destinationPath))
+  }
 
+  /// Trims every eligible filesystem and reports failures together.
+  ///
+  /// - Throws: An error for an invalid request or if any trim fails.
   @Sendable
   public func clean(_ message: XPCMessage) async throws -> XPCMessage {
     guard state == .running else {
@@ -585,6 +788,9 @@ public actor KrunRuntimeService {
     return message.reply()
   }
 
+  /// Copies the root disk and thaws a running guest even on copy failure.
+  ///
+  /// - Throws: A request, freeze, copy or thaw error. Copy errors take precedence.
   @Sendable
   public func snapshotDisk(_ message: XPCMessage) async throws -> XPCMessage {
     guard state == .running || state == .booted else {
@@ -626,448 +832,85 @@ public actor KrunRuntimeService {
       }
     }
 
-    do {
+    let copy = Result {
       try FileManager.default.copyItem(atPath: imagePath, toPath: destinationPath)
-    } catch {
-      let copyError = error
-      if shouldFreeze {
-        do {
-          try await controller.agent.filesystemOperation(
-            operation: .thaw,
-            path: filesystemPath,
-            containerID: controller.id
-          )
-        } catch {
-          log.error(
-            "failed to thaw filesystem after snapshotDisk copy error",
-            metadata: [
-              "copy_error": "\(copyError)",
-              "thaw_error": "\(error)",
-            ]
-          )
-        }
-      }
-      throw ContainerizationError(
-        .internalError,
-        message: "snapshotDisk: failed to copy \(imagePath) to \(destinationPath): \(copyError)"
-      )
     }
-
     if shouldFreeze {
       do {
         try await controller.agent.filesystemOperation(
-          operation: .thaw,
-          path: filesystemPath,
-          containerID: controller.id
+          operation: .thaw, path: filesystemPath, containerID: controller.id
         )
       } catch {
-        throw ContainerizationError(
-          .internalError,
-          message: "snapshotDisk: failed to thaw \(filesystemPath): \(error)"
-        )
+        if case .success = copy {
+          throw ContainerizationError(
+            .internalError, message: "snapshotDisk: failed to thaw \(filesystemPath): \(error)"
+          )
+        }
+        log.error("failed to thaw after snapshot copy failure", metadata: ["error": "\(error)"])
       }
+    }
+    if case .failure(let error) = copy {
+      throw ContainerizationError(
+        .internalError,
+        message: "snapshotDisk: failed to copy \(imagePath) to \(destinationPath): \(error)"
+      )
     }
     return message.reply()
   }
 
-  private func unsupported(_ route: String) -> ContainerizationError {
-    KrunFeatureGate.unsupported("runtime route \(route)")
-  }
-
-  private func waitForProcess(_ id: String) async throws -> ExitStatus {
-    guard let record = processes[id] else {
+  func waitForProcess(_ id: String) async throws -> ExitStatus {
+    let result: Result<ExitStatus, Error>
+    switch processes[id] {
+    case .completed(let exit):
+      result = exit
+    case .running(_, let wait):
+      result = await wait.result
+    case .registered, .starting:
+      throw ContainerizationError(.invalidState, message: "process \(id) has not started")
+    case nil:
       throw ContainerizationError(.notFound, message: "process \(id) does not exist")
     }
 
-    let status: ExitStatus
-    if let exitStatus = record.exitStatus {
-      status = exitStatus
-    } else {
-      guard let task = record.waitTask else {
-        throw ContainerizationError(.invalidState, message: "process \(id) has not started")
-      }
-      status = try await task.value
-    }
-
-    // During an explicit stop, keep the API server's background init waiter blocked
-    // until stop() has finished VM cleanup. Otherwise the API server can deregister
-    // this runtime service while the stop XPC reply is still in flight.
-    if id == config?.id && state == .stopping {
-      await waitForStopCompletion()
-    }
-    return status
+    // The API server can deregister this service as soon as its init waiter
+    // returns. Both live and late waiters must observe completed VM teardown.
+    if id == config?.id { _ = await stopTask?.result }
+    return try result.get()
   }
 
-  private func finalizeProcessExit(id: String, status: ExitStatus) async {
-    guard var record = processes[id] else {
-      return
-    }
-
-    if id == config?.id {
-      // A natural init exit owns cleanup. During an explicit stop, stop() owns cleanup
-      // and the public wait path remains gated until that cleanup is complete. This
-      // matches Apple's RuntimeService .stopping behavior and avoids tearing the VM
-      // down underneath stop()'s graceful wait.
-      if state != .stopping {
-        await cleanupContainer()
-      }
-    } else {
-      if let agent = record.agent, let config {
-        try? await agent.deleteProcess(id: id, containerID: config.id)
-        try? await agent.close()
-      }
-      await record.io?.close()
-    }
-
-    record.exitStatus = status
-    record.waitTask = nil
-    record.agent = nil
-    processes[id] = record
-  }
-
-  /// The guest stopped answering, most likely because the VMM died. Without an
-  /// exit status there is no natural exit to finalize, but the VM's resources
-  /// still need releasing: the helper's launchd job outlives this service.
-  private func failProcessWait(id: String) async {
-    if id == config?.id && state != .stopping {
-      await cleanupContainer()
-    }
+  func recordExit(_ id: String, result: Result<ExitStatus, Error>) {
+    processes[id] = .completed(result)
+    if id == config?.id { beginStop {} }
   }
 
   private func cleanupContainer() async {
-    guard let controller = vm else {
-      state = .stopped
-      releaseStopWaiters()
-      return
-    }
-    // Clear ownership before any await so concurrent stop/wait cleanup is idempotent.
+    defer { state = .stopped }
+    let controller = vm
     vm = nil
     portPool = nil
     copyPortPool = nil
-    let containerID = config?.id
-    let records = processes
-    // Keep completed process records until this runtime instance exits. Apple Container
-    // can issue more than one wait for the init process (the API-server exit monitor and
-    // the requesting client), including a wait that arrives after VM cleanup has started.
-    // The cached ExitStatus in ProcessRecord is the durable answer for those late waiters.
-    state = .stopping
 
-    for (_, record) in records {
-      if let io = record.io {
-        await io.close()
-      } else {
-        for handle in record.hostStdio.compactMap({ $0 }) {
-          try? handle.close()
-        }
+    // A pending start may still be waiting for a guest stdio connection.
+    for case .starting(let start) in processes.values { start.cancel() }
+    for case .starting(let start) in processes.values { _ = await start.result }
+    for (id, record) in processes {
+      switch record {
+      case .registered(_, let handles):
+        for handle in handles.compactMap({ $0 }) { try? handle.close() }
+        processes[id] = nil
+      case .running(_, let wait):
+        wait.cancel()
+        _ = await wait.result
+      case .completed, .starting:
+        break
       }
-      try? await record.agent?.close()
     }
-    await controller.stopSocketRelays()
-    if let containerID {
-      await controller.unmountFilesystems()
-      try? await controller.agent.deleteProcess(id: containerID, containerID: containerID)
-    }
-    await stopSocketForwarders()
+    guard let controller else { return }
+    await controller.teardownGuest(deletingInit: true)
+    await network?.stopForwarders()
     await controller.shutdownVMM()
-    for session in networkSessions { session.close() }
-    networkSessions = []
-    networkAttachments = []
-    state = .stopped
-    releaseStopWaiters()
+    network?.release()
+    network = nil
   }
-
-  private func startSocketForwarders(
-    attachment: Attachment?,
-    publishedPorts: [PublishPort],
-    eventLoopGroup: any EventLoopGroup
-  ) async throws -> [SocketForwarderResult] {
-    guard !publishedPorts.isEmpty else { return [] }
-    let privacyProbeCount = KrunLocalNetworkPrivacy.trigger()
-    log.info(
-      "local network privacy trigger attempted",
-      metadata: ["probe_count": "\(privacyProbeCount)"]
-    )
-    guard let attachment else {
-      throw ContainerizationError(
-        .invalidArgument,
-        message: "published ports require a network attachment"
-      )
-    }
-    guard !publishedPorts.hasOverlaps() else {
-      throw ContainerizationError(
-        .invalidArgument,
-        message: "host ports for different publish port specs may not overlap"
-      )
-    }
-
-    var forwarders: [SocketForwarderResult] = []
-    do {
-      for publishedPort in publishedPorts {
-        for offset in 0..<publishedPort.count {
-          let proxyAddress = try SocketAddress(
-            ipAddress: publishedPort.hostAddress.description,
-            port: Int(publishedPort.hostPort + offset)
-          )
-          let containerIPAddress: String
-          switch publishedPort.hostAddress {
-          case .v4(_):
-            containerIPAddress = attachment.ipv4Address.address.description
-          case .v6(_):
-            guard let ipv6Address = attachment.ipv6Address else {
-              throw ContainerizationError(
-                .invalidState,
-                message: "cannot configure IPv6 port forwarding for container with unknown IPv6 address"
-              )
-            }
-            containerIPAddress = ipv6Address.address.description
-          }
-          let serverAddress = try SocketAddress(
-            ipAddress: containerIPAddress,
-            port: Int(publishedPort.containerPort + offset)
-          )
-          log.info(
-            "creating port forwarder",
-            metadata: [
-              "protocol": "\(publishedPort.proto.rawValue)",
-              "proxy": "\(proxyAddress)",
-              "server": "\(serverAddress)",
-            ]
-          )
-
-          let forwarder: any SocketForwarder
-          switch publishedPort.proto {
-          case .tcp:
-            forwarder = try TCPForwarder(
-              proxyAddress: proxyAddress,
-              serverAddress: serverAddress,
-              eventLoopGroup: eventLoopGroup,
-              log: log
-            )
-          case .udp:
-            forwarder = try UDPForwarder(
-              proxyAddress: proxyAddress,
-              serverAddress: serverAddress,
-              eventLoopGroup: eventLoopGroup,
-              log: log
-            )
-          }
-
-          do {
-            forwarders.append(try await forwarder.run().get())
-          } catch let error as IOError where error.errnoCode == EACCES {
-            if let port = proxyAddress.port, port < 1024 {
-              throw ContainerizationError(
-                .invalidArgument,
-                message: "permission denied while binding host port \(port); ports below 1024 require root privileges"
-              )
-            }
-            throw error
-          }
-        }
-      }
-      return forwarders
-    } catch {
-      await closeSocketForwarders(forwarders)
-      throw error
-    }
-  }
-
-  private func stopSocketForwarders() async {
-    let forwarders = socketForwarders
-    socketForwarders = []
-    await closeSocketForwarders(forwarders)
-  }
-
-  private func closeSocketForwarders(_ forwarders: [SocketForwarderResult]) async {
-    for forwarder in forwarders {
-      forwarder.close()
-    }
-    for forwarder in forwarders {
-      try? await forwarder.wait()
-    }
-  }
-
-  private struct NetworkResources {
-    let sessions: [XPCClientSession]
-    let attachments: [Attachment]
-    let configs: [KrunNetworkConfig]
-  }
-
-  private func prepareNetworking(
-    config: ContainerConfiguration,
-    networkInfos: [NetworkBootstrapInfo],
-    startedAt: ContinuousClock.Instant
-  ) async throws -> NetworkResources {
-    guard config.networks.count == networkInfos.count else {
-      throw ContainerizationError(
-        .invalidArgument,
-        message: "network configuration and bootstrap info counts do not match"
-      )
-    }
-    guard !networkInfos.isEmpty else {
-      return NetworkResources(sessions: [], attachments: [], configs: [])
-    }
-
-    let resourceClient = ContainerAPIClient.NetworkClient()
-    var sessions: [XPCClientSession] = []
-    var attachments: [Attachment] = []
-    var configs: [KrunNetworkConfig] = []
-    do {
-      for (index, info) in networkInfos.enumerated() {
-        let attachmentConfig = config.networks[index]
-        let network = try await resolveNetwork(
-          requestedName: attachmentConfig.network,
-          resourceClient: resourceClient
-        )
-        if attachmentConfig.network != ContainerAPIClient.NetworkClient.defaultNetworkName {
-          guard info.plugin == network.configuration.plugin else {
-            throw ContainerizationError(
-              .invalidState,
-              message:
-                "network plugin changed during container bootstrap for \(attachmentConfig.network): "
-                + "expected \(info.plugin), found \(network.configuration.plugin)"
-            )
-          }
-        }
-        let client = ContainerNetworkClient.NetworkClient(
-          id: network.id,
-          plugin: network.configuration.plugin
-        )
-        let session = client.connect()
-        sessions.append(session)
-        KrunLifecycleTrace.mark(
-          log,
-          startedAt: startedAt,
-          event: "network allocation start",
-          metadata: [
-            "network": "\(network.id)",
-            "requested_network": "\(attachmentConfig.network)",
-            "network_index": "\(index)",
-          ]
-        )
-        var (attachment, _) = try await client.allocate(
-          hostname: attachmentConfig.options.hostname,
-          macAddress: attachmentConfig.options.macAddress,
-          on: session
-        )
-        KrunLifecycleTrace.mark(
-          log,
-          startedAt: startedAt,
-          event: "network allocation complete",
-          metadata: [
-            "ipv4": "\(attachment.ipv4Address)",
-            "network": "\(attachment.network)",
-            "network_index": "\(index)",
-            "variant": "\(attachment.variant ?? "unknown")",
-          ]
-        )
-        if let mtu = attachmentConfig.options.mtu {
-          attachment = Attachment(
-            network: attachment.network,
-            hostname: attachment.hostname,
-            ipv4Address: attachment.ipv4Address,
-            ipv4Gateway: attachment.ipv4Gateway,
-            ipv6Address: attachment.ipv6Address,
-            macAddress: attachment.macAddress,
-            mtu: mtu,
-            variant: attachment.variant
-          )
-        }
-        configs.append(try KrunVMNetBackend.configuration(for: attachment))
-        attachments.append(attachment)
-      }
-      return NetworkResources(
-        sessions: sessions,
-        attachments: attachments,
-        configs: configs
-      )
-    } catch {
-      for session in sessions { session.close() }
-      throw error
-    }
-  }
-
-  private func resolveNetwork(
-    requestedName: String,
-    resourceClient: ContainerAPIClient.NetworkClient
-  ) async throws -> NetworkResource {
-    if requestedName == ContainerAPIClient.NetworkClient.defaultNetworkName {
-      let builtin = try await resourceClient.get(id: requestedName)
-      do {
-        try KrunNetworkPolicy.validateCompatible(builtin)
-        return builtin
-      } catch let error as ContainerizationError where error.code == .unsupported {
-        guard #available(macOS 26, *) else {
-          throw error
-        }
-        return try await ensureManagedDefaultNetwork(resourceClient: resourceClient)
-      }
-    }
-
-    let network = try await resourceClient.get(id: requestedName)
-    try KrunNetworkPolicy.validateCompatible(network)
-    return network
-  }
-
-  private func ensureManagedDefaultNetwork(
-    resourceClient: ContainerAPIClient.NetworkClient
-  ) async throws -> NetworkResource {
-    for _ in 0..<3 {
-      let networks = try await resourceClient.list()
-      if let existing = networks.first(where: {
-        $0.id == KrunNetworkPolicy.managedDefaultNetworkName
-      }) {
-        try KrunNetworkPolicy.validateCompatible(existing)
-        return existing
-      }
-
-      let configuration = try KrunNetworkPolicy.managedDefaultConfiguration(existing: networks)
-      do {
-        let network = try await resourceClient.create(configuration: configuration)
-        try KrunNetworkPolicy.validateCompatible(network)
-        log.info(
-          "created managed default network",
-          metadata: [
-            "network": "\(network.id)",
-            "subnet": "\(network.status.ipv4Subnet)",
-          ]
-        )
-        return network
-      } catch let error as ContainerizationError where error.code == .exists {
-        // Another container may have created `krun`, or another network may have
-        // claimed the selected subnet after our list call. Refresh and retry.
-        continue
-      }
-    }
-
-    throw ContainerizationError(
-      .exists,
-      message:
-        "container-krun-runtime could not create its managed default network after concurrent network changes"
-    )
-  }
-
-  private func waitForStopCompletion() async {
-    guard state == .stopping else {
-      return
-    }
-    await withCheckedContinuation { continuation in
-      if state == .stopping {
-        stopWaiters.append(continuation)
-      } else {
-        continuation.resume()
-      }
-    }
-  }
-
-  private func releaseStopWaiters() {
-    let waiters = stopWaiters
-    stopWaiters.removeAll()
-    for waiter in waiters {
-      waiter.resume()
-    }
-  }
-
 
   private static func prepareContainerLog(_ path: URL) throws {
     if !FileManager.default.fileExists(atPath: path.path) {
@@ -1101,6 +944,66 @@ public actor KrunRuntimeService {
       containerRootFilesystem: runtimeConfig.containerRootFilesystem,
       options: runtimeConfig.options
     )
+  }
+}
+
+/// Guest operations used after a process has started.
+protocol KrunProcessAgent: Sendable {
+  func signalProcess(id: String, containerID: String?, signal: Int32) async throws
+  func waitProcess(id: String, containerID: String?, timeoutInSeconds: Int64?) async throws -> ExitStatus
+  func resizeProcess(id: String, containerID: String?, columns: UInt32, rows: UInt32) async throws
+  func deleteProcess(id: String, containerID: String?) async throws
+  func close() async throws
+}
+
+extension Vminitd: KrunProcessAgent {}
+
+/// Validates stop options before the service changes lifecycle state.
+struct KrunStopRequest: Sendable {
+  private let signal: Int32
+  private let timeout: Int64
+
+  init(options: ContainerStopOptions, defaultSignal: String?) throws {
+    signal = try Signal(options.signal ?? defaultSignal ?? "SIGTERM").rawValue
+    timeout = Int64(options.timeoutInSeconds)
+  }
+
+  // A stalled transport must not extend the user's grace period indefinitely.
+  private static let rpcTimeout: Int64 = 5
+
+  private func deliver(_ signal: Int32, to agent: any KrunProcessAgent, id: String) async throws {
+    try Task.checkCancellation()
+    try await withThrowingTaskGroup(of: Void.self) { group in
+      group.addTask { try await agent.signalProcess(id: id, containerID: id, signal: signal) }
+      group.addTask {
+        try await Task.sleep(for: .seconds(Self.rpcTimeout))
+        throw ContainerizationError(.timeout, message: "signal delivery timed out")
+      }
+      defer { group.cancelAll() }
+      _ = try await group.next()
+    }
+  }
+
+  func send(to agent: any KrunProcessAgent, id: String, reuseWait: Bool) async throws -> ExitStatus {
+    try await deliver(signal, to: agent, id: id)
+    try Task.checkCancellation()
+    if reuseWait {
+      // A successful monitor wait cancels this task, including either sleep.
+      try await Task.sleep(for: .seconds(timeout))
+    } else {
+      do {
+        return try await agent.waitProcess(id: id, containerID: id, timeoutInSeconds: timeout)
+      } catch let error as ContainerizationError where error.code == .timeout {
+        // Only an expired grace period warrants escalation.
+      }
+    }
+    try await deliver(Signal.kill.rawValue, to: agent, id: id)
+    try Task.checkCancellation()
+    if reuseWait {
+      try await Task.sleep(for: .seconds(Self.rpcTimeout))
+      throw ContainerizationError(.timeout, message: "init exit after SIGKILL timed out")
+    }
+    return try await agent.waitProcess(id: id, containerID: id, timeoutInSeconds: Self.rpcTimeout)
   }
 }
 

@@ -7,9 +7,13 @@ import Foundation
   import Darwin
 #endif
 
+/// Allocates exclusive leases from one VM's predeclared vsock mappings.
 public actor KrunPortPool {
+  /// A guest port and its host socket, valid until returned to the issuing pool.
   public struct Lease: Sendable, Hashable {
+    /// The guest-facing vsock port.
     public let port: UInt32
+    /// The Unix socket path the host must listen on.
     public let path: String
   }
 
@@ -17,6 +21,12 @@ public actor KrunPortPool {
   private let rotateReleased: Bool
   private var available: [Lease]
 
+  /// Creates a pool from the VM's fixed socket layout.
+  ///
+  /// - Parameters:
+  ///   - entries: Distinct mappings reserved for this pool.
+  ///   - name: Stream category used in exhaustion diagnostics.
+  ///   - rotateReleased: Queues returned ports last to let old connections expire.
   public init(
     entries: [KrunSocketLayout.IOEntry],
     name: String = "I/O",
@@ -27,8 +37,11 @@ public actor KrunPortPool {
     self.available = entries.map { Lease(port: $0.port, path: $0.path) }
   }
 
+  /// Reserves all requested mappings atomically.
+  ///
+  /// - Throws: An error for a negative count or insufficient free mappings.
   public func take(_ count: Int) throws -> [Lease] {
-    guard count <= available.count else {
+    guard count >= 0, count <= available.count else {
       throw ContainerizationError(
         .internalError,
         message:
@@ -40,6 +53,7 @@ public actor KrunPortPool {
     return leases
   }
 
+  /// Returns leases to this pool after their listeners and socket paths are removed.
   public func put(_ leases: [Lease]) {
     available.append(contentsOf: leases)
     if !rotateReleased {
@@ -74,11 +88,82 @@ actor KrunProcessLog {
   }
 }
 
+// Stdout and stderr may share a pipe. Serialize each readiness check and
+// write so both relays cannot claim the same space. Waiting yields the actor.
+private actor KrunOutputWriter {
+  func write(_ data: Data, to host: FileHandle) async -> Bool {
+    let fd = host.fileDescriptor
+    var offset = 0
+    var stalled = 0
+    while offset < data.count {
+      guard !Task.isCancelled else { return false }
+      var info = stat()
+      guard fstat(fd, &info) == 0 else { return false }
+      let type = info.st_mode & mode_t(S_IFMT)
+      var count = data.count - offset
+      if type == mode_t(S_IFIFO) {
+        // Darwin can report POLLOUT when another atomic write would still
+        // block. Limit outstanding bytes on the client pipe to PIPE_BUF.
+        let available = Int(PIPE_BUF) - Int(info.st_size)
+        if available <= 0 {
+          // Let an active reader catch up without a timer on every chunk.
+          // Back off when the client has stopped consuming output.
+          if stalled < 8 {
+            stalled += 1
+            await Task.yield()
+          } else {
+            try? await Task.sleep(for: .milliseconds(1))
+          }
+          continue
+        }
+        stalled = 0
+        count = min(count, available)
+      }
+      let written = data.withUnsafeBytes { bytes in
+        let buffer = bytes.baseAddress!.advanced(by: offset)
+        if type == mode_t(S_IFSOCK) {
+          return Darwin.send(fd, buffer, count, MSG_DONTWAIT)
+        }
+        return Darwin.write(fd, buffer, count)
+      }
+      if written > 0 {
+        offset += written
+      } else if written < 0 && errno == EAGAIN {
+        await waitUntilWritable(fd)
+      } else if written == 0 || errno != EINTR {
+        return false
+      }
+    }
+    return true
+  }
+
+  // Resume once, after Dispatch has stopped using the descriptor. Either
+  // writable space or task cancellation can end this wait.
+  private func waitUntilWritable(_ fd: Int32) async {
+    let source = DispatchSource.makeWriteSource(fileDescriptor: fd)
+    await withTaskCancellationHandler {
+      await withCheckedContinuation { continuation in
+        source.setEventHandler { source.cancel() }
+        source.setCancelHandler { continuation.resume() }
+        source.activate()
+      }
+    } onCancel: {
+      source.cancel()
+    }
+  }
+}
+
+/// Owns one process's host streams, guest connections and stdio leases.
 public final class KrunProcessIO: @unchecked Sendable {
+  /// The guest stdin mapping, absent for a closed input stream.
   public let stdinPort: UInt32?
+  /// The output mapping, also used for merged terminal output.
   public let stdoutPort: UInt32?
+  /// The separate error mapping, absent for terminals.
   public let stderrPort: UInt32?
 
+  private let closeLock = NSLock()
+  private var closing: Task<Void, Never>?
   private let pool: KrunPortPool
   private let leases: [KrunPortPool.Lease]
   private let hostHandles: [FileHandle?]
@@ -109,6 +194,33 @@ public final class KrunProcessIO: @unchecked Sendable {
     self.stderrPort = ports[2]
   }
 
+  private static func validateOutput(_ handle: FileHandle) throws {
+    let fd = handle.fileDescriptor
+    var info = stat()
+    guard fstat(fd, &info) == 0 else {
+      throw ContainerizationError(.invalidArgument, message: "invalid output descriptor")
+    }
+    guard info.st_mode & mode_t(S_IFMT) == mode_t(S_IFIFO) else { return }
+    // Only anonymous pipes expose queued bytes through st_size. A blocking
+    // FIFO write cannot be canceled, and changing its flags affects the client.
+    var pipe = pipe_fdinfo()
+    let size = Int32(MemoryLayout.size(ofValue: pipe))
+    if proc_pidfdinfo(getpid(), fd, PROC_PIDFDPIPEINFO, &pipe, size) == size { return }
+    let flags = fcntl(fd, F_GETFL)
+    guard flags >= 0, flags & O_NONBLOCK != 0 else {
+      throw KrunFeatureGate.unsupported("blocking named FIFO output")
+    }
+  }
+
+  /// Opens host listeners before the guest process is created.
+  ///
+  /// - Parameters:
+  ///   - inputHandles: Stdin, stdout and stderr in order. Nil entries omit streams.
+  ///     Named FIFOs used for output must already be nonblocking.
+  ///   - terminal: Merges stderr into stdout and forbids a separate stderr handle.
+  ///   - pool: The VM's stdio mappings.
+  /// - Returns: A session the caller must close even if process creation fails.
+  /// - Throws: An error for invalid streams, exhausted mappings or listener failure.
   public static func prepare(
     hostHandles inputHandles: [FileHandle?],
     terminal: Bool,
@@ -133,6 +245,7 @@ public final class KrunProcessIO: @unchecked Sendable {
       hostHandles[i] = inputHandles[i]
     }
     if terminal, hostHandles[2] != nil {
+      await processLog?.close()
       throw ContainerizationError(
         .invalidArgument, message: "stderr cannot be separate when terminal=true")
     }
@@ -145,6 +258,9 @@ public final class KrunProcessIO: @unchecked Sendable {
     let needed = needsStream.filter { $0 }.count
     let leases: [KrunPortPool.Lease]
     do {
+      for output in hostHandles.dropFirst().compactMap({ $0 }) {
+        try validateOutput(output)
+      }
       leases = try await pool.take(needed)
     } catch {
       await processLog?.close()
@@ -162,14 +278,14 @@ public final class KrunProcessIO: @unchecked Sendable {
           continue
         }
         let lease = leases[leaseIndex]
-        leaseIndex += 1
-        ports[index] = lease.port
         let socket = try Socket(
           type: UnixType(path: lease.path, perms: 0o600, unlinkExisting: true),
           closeOnDeinit: true
         )
-        try socket.listen()
+        leaseIndex += 1
+        ports[index] = lease.port
         listeners[index] = socket
+        try socket.listen()
         let stream = try socket.acceptStream()
         accepts.append(
           Task {
@@ -197,6 +313,9 @@ public final class KrunProcessIO: @unchecked Sendable {
         try? listener.close()
       }
       await processLog?.close()
+      for lease in leases.prefix(leaseIndex) {
+        try? FileManager.default.removeItem(atPath: lease.path)
+      }
       await pool.put(leases)
       throw error
     }
@@ -212,13 +331,28 @@ public final class KrunProcessIO: @unchecked Sendable {
     )
   }
 
+  /// Accepts the guest endpoints before process start.
+  ///
+  /// - Throws: An error if any expected connection fails.
   public func waitForGuestConnections() async throws {
-    for index in 0..<3 {
-      guestHandles[index] = try await accepts[index].value
-      try? listeners[index]?.close()
+    try await withTaskCancellationHandler {
+      for index in accepts.indices {
+        guestHandles[index] = try await accepts[index].value
+        try? listeners[index]?.close()
+      }
+      try Task.checkCancellation()
+    } onCancel: {
+      // These accepts started before the create RPC and outlive its caller.
+      for accept in self.accepts { accept.cancel() }
     }
   }
 
+  /// Starts copying connected streams and forwards stdin EOF to the guest.
+  ///
+  /// - Parameters:
+  ///   - agent: The process-specific vminitd connection.
+  ///   - id: The guest process identifier.
+  ///   - containerID: The owning container identifier.
   public func startRelays(agent: Vminitd, id: String, containerID: String) {
     if let host = hostHandles[0], let guest = guestHandles[0] {
       inputTask = Task {
@@ -233,6 +367,11 @@ public final class KrunProcessIO: @unchecked Sendable {
         try? await agent.closeProcessStdin(id: id, containerID: containerID)
       }
     }
+    startOutputRelays()
+  }
+
+  func startOutputRelays() {
+    let writer = KrunOutputWriter()
     for index in 1...2 {
       guard let guest = guestHandles[index] else { continue }
       let host = hostHandles[index]
@@ -241,12 +380,9 @@ public final class KrunProcessIO: @unchecked Sendable {
         Task {
           var hostWritable = host != nil
           for await data in Self.stream(guest) {
+            if Task.isCancelled { break }
             if let host, hostWritable {
-              do {
-                try host.write(contentsOf: data)
-              } catch {
-                hostWritable = false
-              }
+              hostWritable = await writer.write(data, to: host)
             }
             if let processLog {
               await processLog.write(data)
@@ -261,6 +397,7 @@ public final class KrunProcessIO: @unchecked Sendable {
     }
   }
 
+  /// Allows three seconds for output to drain before cancelling lingering relays.
   public func waitForOutput() async {
     await Self.waitForOutputTasks(outputTasks, timeout: .seconds(3))
     inputTask?.cancel()
@@ -294,11 +431,28 @@ public final class KrunProcessIO: @unchecked Sendable {
     }
   }
 
+  /// Joins any ongoing close and returns each lease after unlinking its socket.
   public func close() async {
-    inputTask?.cancel()
-    for task in outputTasks {
-      task.cancel()
+    await close(keepingHostHandles: false)
+  }
+
+  // A failed launch returns the same host streams to the registration for retry.
+  func close(keepingHostHandles: Bool) async {
+    let task = closeLock.withLock {
+      if let closing { return closing }
+      let task = Task { await releaseResources(keepingHostHandles: keepingHostHandles) }
+      closing = task
+      return task
     }
+    await task.value
+  }
+
+  private func releaseResources(keepingHostHandles: Bool) async {
+    inputTask?.cancel()
+    for task in outputTasks { task.cancel() }
+    // A failed guest wait skips the normal drain. Finish any in-flight writes
+    // before closing descriptors that a subsequent exec could reuse.
+    for task in outputTasks { await task.value }
     for task in accepts {
       task.cancel()
     }
@@ -306,9 +460,11 @@ public final class KrunProcessIO: @unchecked Sendable {
       handle.readabilityHandler = nil
       try? handle.close()
     }
-    for handle in hostHandles.compactMap({ $0 }) {
-      handle.readabilityHandler = nil
-      try? handle.close()
+    if !keepingHostHandles {
+      for handle in hostHandles.compactMap({ $0 }) {
+        handle.readabilityHandler = nil
+        try? handle.close()
+      }
     }
     await processLog?.close()
     for listener in listeners.compactMap({ $0 }) {

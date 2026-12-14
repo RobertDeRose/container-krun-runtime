@@ -383,7 +383,7 @@ capture_libkrun_provenance(){
     printf 'libkrun checkout unavailable\n' >"$OUT/libkrun-git-status.txt"
   fi
 
-  install_root="${INSTALL_ROOT:-$(python3 scripts/install_root.py 2>/dev/null || true)}"
+  install_root="${INSTALL_ROOT:-$(scripts/setup.sh --print-prefix 2>/dev/null || true)}"
   [[ -n "$install_root" ]] || return 0
   provenance="$install_root/libexec/container-plugins/container-krun-runtime/lib/libkrun.provenance"
   [[ -r "$provenance" ]] || return 0

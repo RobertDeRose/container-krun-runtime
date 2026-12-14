@@ -17,8 +17,8 @@ usage() {
   cat <<'USAGE'
 Usage: scripts/validate_runtime_regression.sh [options]
 
-Validate the v0.1 runtime lifecycle and memory-reclamation contracts with the
-v0.2 allocationOnly network enabled.
+Validate the runtime lifecycle and memory-reclamation contracts with the
+allocationOnly network enabled.
 
 Options:
   --install                   Build/install the current checkout and restart Apple Container.
@@ -97,122 +97,20 @@ ARCHIVE="$RESULT_ROOT/container-krun-runtime-regression-${STAMP}-$$.tar.gz"
 mkdir -p "$RESULT_DIR"
 
 START_LOCAL="$(date '+%Y-%m-%d %H:%M:%S')"
-FAILURES=0
+# shellcheck source=scripts/validation_common.sh
+source "$(dirname "${BASH_SOURCE[0]}")/validation_common.sh"
+STATE_TIMEOUT_SECONDS=10
 WARNINGS=0
 declare -a CONTAINERS=()
-
-log() {
-  printf '%s\n' "$*" | tee -a "$RESULT_DIR/progress.txt"
-}
-
-pass() {
-  printf 'PASS: %s\n' "$*" | tee -a "$RESULT_DIR/results.txt"
-}
-
-fail() {
-  printf 'FAIL: %s\n' "$*" | tee -a "$RESULT_DIR/results.txt" >&2
-  FAILURES=$((FAILURES + 1))
-}
 
 warn() {
   printf 'WARN: %s\n' "$*" | tee -a "$RESULT_DIR/results.txt" >&2
   WARNINGS=$((WARNINGS + 1))
 }
 
-run_capture() {
-  local name="$1"
-  local status
-  shift
-  {
-    printf '$'
-    printf ' %q' "$@"
-    printf '\n'
-    "$@"
-    status=$?
-    printf '\nexit_status=%d\n' "$status"
-  } >"$RESULT_DIR/$name.txt" 2>&1
-  return "$status"
-}
-
-run_shell_capture() {
-  local name="$1"
-  local status
-  shift
-  {
-    printf '$ %s\n' "$*"
-    /bin/bash -c "$*"
-    status=$?
-    printf '\nexit_status=%d\n' "$status"
-  } >"$RESULT_DIR/$name.txt" 2>&1
-  return "$status"
-}
-
-expect_success() {
-  local name="$1"
-  shift
-  if run_capture "$name" "$@"; then
-    pass "$name"
-  else
-    fail "$name"
-  fi
-}
-
-expect_status() {
-  local expected="$1"
-  local name="$2"
-  shift 2
-  run_capture "$name" "$@"
-  local status=$?
-  if ((status == expected)); then
-    pass "$name exited $expected"
-  else
-    fail "$name exited $status, expected $expected"
-  fi
-}
-
 register_container() {
   CONTAINERS+=("$1")
 }
-
-container_state() {
-  local id="$1"
-  container inspect "$id" 2>/dev/null | python3 -c '
-import json, sys
-try:
-    items = json.load(sys.stdin)
-    print(items[0]["status"]["state"])
-except Exception:
-    raise SystemExit(1)
-' 2>/dev/null
-}
-
-wait_for_state() {
-  local id="$1"
-  local expected="$2"
-  local timeout_seconds="${3:-10}"
-  local deadline=$((SECONDS + timeout_seconds))
-  while ((SECONDS < deadline)); do
-    if [[ "$(container_state "$id" || true)" == "$expected" ]]; then
-      return 0
-    fi
-    sleep 0.1
-  done
-  return 1
-}
-
-wait_for_runtime_cleanup() {
-  local id="$1"
-  local timeout_seconds="${2:-10}"
-  local deadline=$((SECONDS + timeout_seconds))
-  while ((SECONDS < deadline)); do
-    if ! /bin/ps -axo command= | grep -F -- "$id" | grep -Eq 'container-krun-runtime|container-krun-vmm-helper'; then
-      return 0
-    fi
-    sleep 0.25
-  done
-  return 1
-}
-
 
 copy_if_readable() {
   local source="$1"
@@ -430,8 +328,8 @@ else
   fail "attached exec stdout/stderr"
 fi
 
-run_shell_capture exec_stdin "printf '%s\\n' stdin-ok | container exec -i '$LIFE_ID' sh -c 'read line; echo stdin=\"\$line\"'"
-if grep -q 'stdin=stdin-ok' "$RESULT_DIR/exec_stdin.txt"; then
+if run_capture exec_stdin /bin/bash -c "printf '%s\\n' stdin-ok | container exec -i '$LIFE_ID' sh -c 'read line; echo stdin=\"\$line\"'" \
+  && grep -q 'stdin=stdin-ok' "$RESULT_DIR/exec_stdin.txt"; then
   pass "interactive stdin"
 else
   fail "interactive stdin"

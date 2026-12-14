@@ -13,20 +13,22 @@ import NIOPosix
   import Darwin
 #endif
 
+/// Owns one launchd helper, its guest connection and the VM's host resources.
 public final class KrunVMController: @unchecked Sendable {
+  /// The container identifier used for guest RPCs.
   public let id: String
+  /// The host bundle containing the boot inputs, helper configuration and logs.
   public let bundle: ContainerResource.Bundle
+  /// The container configuration read at boot.
   public let config: ContainerConfiguration
+  /// The guest staging path of the root disk.
   public let rootPath: String
+  /// The VM's fixed Unix socket and vsock assignments.
   public let socketLayout: KrunSocketLayout
+  /// The VM-wide connection for setup and control operations.
   public let agent: Vminitd
-  let volumeAttachments: [KrunVolumeAttachment]
-  let virtioFSShares: [KrunVirtioFSShare]
-  let socketRelays: [KrunUnixSocketRelay]
-
-  var socketMounts: [ContainerizationOCI.Mount] {
-    KrunUnixSocketRelays.ociMounts(socketRelays)
-  }
+  let paths: KrunContainerPath
+  private let socketRelays: [KrunUnixSocketRelay]
 
   private let helper: KrunHelperJob
   private let helperControl: FileHandle
@@ -35,40 +37,50 @@ public final class KrunVMController: @unchecked Sendable {
   )
   let eventLoopGroup: MultiThreadedEventLoopGroup
   private let log: Logger
-  private let helperLogHandle: FileHandle
+  private let guest: KrunGuestResources
 
   private init(
     id: String,
     bundle: ContainerResource.Bundle,
     config: ContainerConfiguration,
-    rootPath: String,
+    paths: KrunContainerPath,
     socketLayout: KrunSocketLayout,
     agent: Vminitd,
-    volumeAttachments: [KrunVolumeAttachment],
-    virtioFSShares: [KrunVirtioFSShare],
     socketRelays: [KrunUnixSocketRelay],
     helper: KrunHelperJob,
     helperControl: FileHandle,
     group: MultiThreadedEventLoopGroup,
     log: Logger,
-    helperLogHandle: FileHandle
+    guest: KrunGuestResources
   ) {
     self.id = id
     self.bundle = bundle
     self.config = config
-    self.rootPath = rootPath
+    self.paths = paths
+    self.rootPath = paths.rootPath
     self.socketLayout = socketLayout
     self.agent = agent
-    self.volumeAttachments = volumeAttachments
-    self.virtioFSShares = virtioFSShares
     self.socketRelays = socketRelays
     self.helper = helper
     self.helperControl = helperControl
     self.eventLoopGroup = group
     self.log = log
-    self.helperLogHandle = helperLogHandle
+    self.guest = guest
   }
 
+  /// Starts the helper and prepares guest mounts, relays and networking.
+  ///
+  /// - Parameters:
+  ///   - bundle: Apple Container's bundle with kernel and disk inputs.
+  ///   - helperPath: Helper executable for a VM without native networking.
+  ///   - networkConfigs: Native interfaces in guest device order.
+  ///   - networkAttachments: Matching allocations in the same order.
+  ///   - dynamicEnv: Per-start environment used to locate the SSH agent.
+  ///   - lifecycleStartedAt: Origin for elapsed startup diagnostics.
+  ///   - libkrunPath: Library for a VM without native networking.
+  ///   - log: Destination for lifecycle and cleanup diagnostics.
+  /// - Returns: A ready VM whose owner must arrange shutdown.
+  /// - Throws: An error if validation, launch, readiness or guest setup fails.
   public static func boot(
     bundle: ContainerResource.Bundle,
     helperPath: String,
@@ -115,14 +127,11 @@ public final class KrunVMController: @unchecked Sendable {
       let volumeAttachments = try KrunVolumeLayout.attachments(for: config)
       let virtioFSShares = try KrunVirtioFSLayout.shares(for: config)
       let rootPath = KrunSpecBuilder.guestRootPath(containerID: config.id)
-      let socketRelays = try KrunUnixSocketRelays.make(
-        config: config,
-        dynamicEnv: dynamicEnv,
-        rootPath: rootPath,
-        volumeAttachments: volumeAttachments,
-        virtioFSShares: virtioFSShares
+      var paths = try KrunContainerPath(
+        config: config, rootPath: rootPath, volumeAttachments: volumeAttachments, virtioFSShares: virtioFSShares
       )
-      try KrunUnixSocketRelays.prepareHostPaths(socketRelays)
+      let socketRelays = try KrunUnixSocketRelays.make(config: config, dynamicEnv: dynamicEnv, paths: paths)
+      paths.addSocketMounts(KrunUnixSocketRelays.ociMounts(socketRelays))
 
       guard FileManager.default.isReadableFile(atPath: selectedHelper) else {
         throw ContainerizationError(
@@ -136,21 +145,17 @@ public final class KrunVMController: @unchecked Sendable {
         id: config.id,
         relayMappings: socketRelays.map(\.mapping)
       )
-      try FileManager.default.createDirectory(
-        at: layout.directory,
-        withIntermediateDirectories: false,
-        attributes: [.posixPermissions: 0o700]
-      )
-
-      let cpus = config.resources.cpus + config.resources.cpuOverhead
-      guard cpus > 0, cpus <= Int(UInt8.max) else {
+      let (cpus, overflow) = config.resources.cpus.addingReportingOverflow(config.resources.cpuOverhead)
+      guard !overflow, cpus > 0, cpus <= Int(UInt8.max) else {
         throw ContainerizationError(.invalidArgument, message: "invalid VM CPU count \(cpus)")
       }
-      let memoryBytes = config.resources.memoryInBytes + KrunDefaults.memoryOverheadBytes
-      let memoryMiB64 = (memoryBytes + 1024 * 1024 - 1) / (1024 * 1024)
-      guard memoryMiB64 <= UInt64(UInt32.max) else {
+      let mib: UInt64 = 1024 * 1024
+      guard config.resources.memoryInBytes <= UInt64(UInt32.max) * mib - KrunDefaults.memoryOverheadBytes else {
         throw ContainerizationError(.invalidArgument, message: "VM memory exceeds libkrun limit")
       }
+      let memoryBytes = config.resources.memoryInBytes + KrunDefaults.memoryOverheadBytes
+      let memoryMiB64 = (memoryBytes + mib - 1) / mib
+      try KrunUnixSocketRelays.prepareHostPaths(socketRelays)
 
       let helperConfig = KrunVMMConfig(
         libkrun: selectedLibkrun,
@@ -165,18 +170,16 @@ public final class KrunVMController: @unchecked Sendable {
         networks: networkConfigs,
         disks: volumeAttachments.map(\.diskConfig),
         virtioFS: virtioFSShares.map(\.vmmConfig),
-        controlSocketPath: layout.directory.appendingPathComponent("vmm").path
+        controlSocketPath: layout.helperControlPath
       )
       let helperConfigPath = bundle.filePath(for: "krun-vmm.json")
       try JSONEncoder().encode(helperConfig).write(to: helperConfigPath, options: .atomic)
       try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: helperConfigPath.path)
 
       let helperLogPath = bundle.filePath(for: "krun-vmm.log")
-      FileManager.default.createFile(atPath: helperLogPath.path, contents: nil)
-      let helperLog = try FileHandle(forWritingTo: helperLogPath)
-      let controlListener = try KrunVMMControlChannel.listen(
-        path: layout.directory.appendingPathComponent("vmm").path
-      )
+      guard FileManager.default.createFile(atPath: helperLogPath.path, contents: nil) else {
+        throw ContainerizationError(.internalError, message: "cannot create helper log")
+      }
       let helperArguments = nativeVMNet
         ? ["/usr/bin/sudo", "-n", "--", selectedHelper, helperConfigPath.path]
         : [selectedHelper, helperConfigPath.path]
@@ -185,9 +188,8 @@ public final class KrunVMController: @unchecked Sendable {
         startedAt: lifecycleStartedAt,
         event: "libkrun helper launch"
       )
-      let helper: KrunHelperJob
-      do {
-        helper = try KrunHelperJob.launch(
+      let (controlListener, helper) = try layout.launchHelper {
+        try KrunHelperJob.launch(
           label: KrunHelperJob.label(forContainer: config.id),
           arguments: helperArguments,
           // sudo discards the environment for the native helper anyway.
@@ -195,9 +197,6 @@ public final class KrunVMController: @unchecked Sendable {
           logPath: helperLogPath.path,
           plistPath: bundle.filePath(for: "krun-vmm.plist")
         )
-      } catch {
-        try? controlListener.close()
-        throw error
       }
       KrunLifecycleTrace.mark(
         log,
@@ -208,6 +207,7 @@ public final class KrunVMController: @unchecked Sendable {
 
       let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
       var cleanupAgent: Vminitd?
+      var guest = KrunGuestResources()
       var helperControl: FileHandle?
       do {
         let control = try await acceptHelperControl(
@@ -226,134 +226,34 @@ public final class KrunVMController: @unchecked Sendable {
           initialProbeTimeoutMilliseconds: 50
         )
         cleanupAgent = agent
-        try KrunUnixSocketRelays.applyHostPermissions(socketRelays)
-        KrunLifecycleTrace.mark(
-          log,
-          startedAt: lifecycleStartedAt,
-          event: "guest setup start"
+        try await prepareGuest(
+          &guest, agent: agent, config: config, rootPath: rootPath,
+          volumeAttachments: volumeAttachments, virtioFSShares: virtioFSShares,
+          socketRelays: socketRelays, networkAttachments: networkAttachments,
+          lifecycleStartedAt: lifecycleStartedAt, log: log
         )
-        try await agent.standardSetup()
-        let sysctls = KrunSpecBuilder.guestSysctls(config)
-        if !sysctls.isEmpty {
-          try await agent.sysctl(settings: sysctls)
-        }
-        KrunLifecycleTrace.mark(
-          log,
-          startedAt: lifecycleStartedAt,
-          event: "guest setup complete"
-        )
-        KrunLifecycleTrace.mark(
-          log,
-          startedAt: lifecycleStartedAt,
-          event: "rootfs mount start"
-        )
-        try await agent.mkdir(path: rootPath, all: true, perms: 0o755)
-        try await agent.mount(
-          ContainerizationOCI.Mount(
-            type: "ext4",
-            source: "/dev/vdb",
-            destination: rootPath
-          )
-        )
-        KrunLifecycleTrace.mark(
-          log,
-          startedAt: lifecycleStartedAt,
-          event: "rootfs mount complete"
-        )
-        for (index, volume) in volumeAttachments.enumerated() {
-          try await agent.mkdir(path: volume.stagingPath, all: true, perms: 0o755)
-          try await agent.mount(
-            ContainerizationOCI.Mount(
-              type: "ext4",
-              source: volume.devicePath,
-              destination: volume.stagingPath,
-              options: volume.readOnly ? ["ro"] : []
-            )
-          )
-          KrunLifecycleTrace.mark(
-            log,
-            startedAt: lifecycleStartedAt,
-            event: "volume mount complete",
-            metadata: ["volume_index": "\(index)"]
-          )
-        }
-        for (index, share) in virtioFSShares.enumerated() {
-          try await agent.mkdir(path: share.stagingPath, all: true, perms: 0o755)
-          try await agent.mount(share.guestMount)
-          KrunLifecycleTrace.mark(
-            log,
-            startedAt: lifecycleStartedAt,
-            event: "virtiofs mount complete",
-            metadata: ["share_index": "\(index)"]
-          )
-        }
-        try await KrunUnixSocketRelays.start(socketRelays, agent: agent)
-        if !socketRelays.isEmpty {
-          KrunLifecycleTrace.mark(
-            log,
-            startedAt: lifecycleStartedAt,
-            event: "Unix socket relays ready",
-            metadata: ["relay_count": "\(socketRelays.count)"]
-          )
-        }
-        if !networkAttachments.isEmpty {
-          KrunLifecycleTrace.mark(
-            log,
-            startedAt: lifecycleStartedAt,
-            event: "guest network configuration start"
-          )
-        }
-        try await configureNetworking(
-          agent: agent,
-          config: config,
-          attachments: networkAttachments,
-          rootPath: rootPath,
-          lifecycleStartedAt: lifecycleStartedAt,
-          log: log
-        )
-        if !networkAttachments.isEmpty {
-          KrunLifecycleTrace.mark(
-            log,
-            startedAt: lifecycleStartedAt,
-            event: "guest network configuration complete"
-          )
-        }
         return KrunVMController(
           id: config.id,
           bundle: bundle,
           config: config,
-          rootPath: rootPath,
+          paths: paths,
           socketLayout: layout,
           agent: agent,
-          volumeAttachments: volumeAttachments,
-          virtioFSShares: virtioFSShares,
           socketRelays: socketRelays,
           helper: helper,
           helperControl: control,
           group: group,
           log: log,
-          helperLogHandle: helperLog
+          guest: guest
         )
       } catch {
         if let cleanupAgent {
-          await KrunUnixSocketRelays.stop(socketRelays, agent: cleanupAgent)
-          for share in virtioFSShares.reversed() {
-            try? await cleanupAgent.umount(path: share.stagingPath, flags: 0)
-          }
-          for volume in volumeAttachments.reversed() {
-            try? await cleanupAgent.umount(path: volume.stagingPath, flags: 0)
-          }
-          try? await cleanupAgent.umount(
-            path: KrunSpecBuilder.guestRootPath(containerID: config.id),
-            flags: 0
-          )
-          try? await cleanupAgent.sync()
-          try? await cleanupAgent.close()
+          await guest.teardown(agent: cleanupAgent, log: log)
         }
         try? helperControl?.close()
-        helper.stop()
+        helper.stop(log: log)
+        try? await cleanupAgent?.close()
         KrunUnixSocketRelays.cleanupHostPaths(socketRelays)
-        try? helperLog.close()
         try? await group.shutdownGracefully()
         try? FileManager.default.removeItem(at: layout.directory)
         throw error
@@ -361,32 +261,119 @@ public final class KrunVMController: @unchecked Sendable {
     #endif
   }
 
-  func stopSocketRelays() async {
-    await KrunUnixSocketRelays.stop(socketRelays, agent: agent)
+  private static func prepareGuest(
+    _ guest: inout KrunGuestResources, agent: Vminitd, config: ContainerConfiguration,
+    rootPath: String, volumeAttachments: [KrunVolumeAttachment], virtioFSShares: [KrunVirtioFSShare],
+    socketRelays: [KrunUnixSocketRelay], networkAttachments: [Attachment],
+    lifecycleStartedAt: ContinuousClock.Instant, log: Logger
+  ) async throws {
+    try KrunUnixSocketRelays.applyHostPermissions(socketRelays)
+    KrunLifecycleTrace.mark(
+      log,
+      startedAt: lifecycleStartedAt,
+      event: "guest setup start"
+    )
+    try await agent.standardSetup()
+    let sysctls = KrunSpecBuilder.guestSysctls(config)
+    if !sysctls.isEmpty {
+      try await agent.sysctl(settings: sysctls)
+    }
+    KrunLifecycleTrace.mark(
+      log,
+      startedAt: lifecycleStartedAt,
+      event: "guest setup complete"
+    )
+    KrunLifecycleTrace.mark(
+      log,
+      startedAt: lifecycleStartedAt,
+      event: "rootfs mount start"
+    )
+    try await guest.mount(agent,
+      ContainerizationOCI.Mount(
+        type: "ext4",
+        source: "/dev/vdb",
+        destination: rootPath
+      )
+    )
+    KrunLifecycleTrace.mark(
+      log,
+      startedAt: lifecycleStartedAt,
+      event: "rootfs mount complete"
+    )
+    for (index, volume) in volumeAttachments.enumerated() {
+      try await guest.mount(agent,
+        ContainerizationOCI.Mount(
+          type: "ext4",
+          source: volume.devicePath,
+          destination: volume.stagingPath,
+          options: volume.readOnly ? ["ro"] : []
+        )
+      )
+      KrunLifecycleTrace.mark(
+        log,
+        startedAt: lifecycleStartedAt,
+        event: "volume mount complete",
+        metadata: ["volume_index": "\(index)"]
+      )
+    }
+    for (index, share) in virtioFSShares.enumerated() {
+      try await guest.mount(agent, share.guestMount)
+      KrunLifecycleTrace.mark(
+        log,
+        startedAt: lifecycleStartedAt,
+        event: "virtiofs mount complete",
+        metadata: ["share_index": "\(index)"]
+      )
+    }
+    try await guest.startRelays(socketRelays, agent: agent)
+    if !socketRelays.isEmpty {
+      KrunLifecycleTrace.mark(
+        log,
+        startedAt: lifecycleStartedAt,
+        event: "Unix socket relays ready",
+        metadata: ["relay_count": "\(socketRelays.count)"]
+      )
+    }
+    if !networkAttachments.isEmpty {
+      KrunLifecycleTrace.mark(
+        log,
+        startedAt: lifecycleStartedAt,
+        event: "guest network configuration start"
+      )
+    }
+    try await configureNetworking(
+      agent: agent,
+      config: config,
+      attachments: networkAttachments,
+      rootPath: rootPath,
+      lifecycleStartedAt: lifecycleStartedAt,
+      log: log
+    )
+    if !networkAttachments.isEmpty {
+      KrunLifecycleTrace.mark(
+        log,
+        startedAt: lifecycleStartedAt,
+        event: "guest network configuration complete"
+      )
+    }
   }
 
-  func unmountFilesystems() async {
-    for share in virtioFSShares.reversed() {
-      try? await agent.umount(path: share.stagingPath, flags: 0)
-    }
-    for volume in volumeAttachments.reversed() {
-      try? await agent.umount(path: volume.stagingPath, flags: 0)
-    }
-    try? await agent.umount(path: rootPath, flags: 0)
-    try? await agent.sync()
+  func teardownGuest(deletingInit: Bool = false) async {
+    await guest.teardown(agent: agent, log: log, initID: deletingInit ? id : nil)
   }
 
+  /// Stops relays, unmounts guest filesystems and releases the VM.
   public func shutdownGuest() async {
-    await stopSocketRelays()
-    await unmountFilesystems()
+    await teardownGuest()
     await shutdownVMM()
   }
 
-  /// Open an independent control connection to vminitd for one process lifecycle.
+  /// Opens a dedicated vminitd connection for one process lifecycle.
   ///
-  /// Apple Containerization gives each LinuxProcess its own agent connection. Keep
-  /// the long-running init wait and exec waits off the controller connection so a
-  /// completed exec cannot interfere with VM-level RPCs or the init process waiter.
+  /// A long-running process wait must not interfere with VM-wide control RPCs.
+  ///
+  /// - Returns: A connection the process owner must close.
+  /// - Throws: An error if the helper exits or readiness fails.
   public func dialAgent() async throws -> Vminitd {
     try await Self.connectAgent(
       socketPath: socketLayout.controlPath,
@@ -399,6 +386,11 @@ public final class KrunVMController: @unchecked Sendable {
     )
   }
 
+  /// Opens a host connection to a guest vsock listener.
+  ///
+  /// - Parameter port: The guest's AF_VSOCK port.
+  /// - Returns: A connected file handle that the caller owns and must close.
+  /// - Throws: An error if the helper stops, the exchange fails or the guest refuses.
   public func dialVsock(port: UInt32) async throws -> FileHandle {
     let helper = self.helper
     let controlFD = helperControl.fileDescriptor
@@ -418,13 +410,12 @@ public final class KrunVMController: @unchecked Sendable {
     }
   }
 
+  /// Stops the helper and releases host resources after guest teardown.
   public func shutdownVMM() async {
-    await stopSocketRelays()
-    try? await agent.close()
     try? helperControl.close()
-    helper.stop()
+    helper.stop(log: log)
+    try? await agent.close()
     KrunUnixSocketRelays.cleanupHostPaths(socketRelays)
-    try? helperLogHandle.close()
     try? await eventLoopGroup.shutdownGracefully()
     try? FileManager.default.removeItem(at: socketLayout.directory)
   }
@@ -447,7 +438,7 @@ public final class KrunVMController: @unchecked Sendable {
       attempt += 1
       // Raw UDS failures back off; stale connected probes retry more quickly.
       var retryDelay: Duration = .milliseconds(100)
-      guard helper.isRunning else {
+      guard helper.status != .exited else {
         let log = (try? String(contentsOf: helperLogPath, encoding: .utf8)) ?? ""
         throw ContainerizationError(
           .internalError,
@@ -553,7 +544,7 @@ public final class KrunVMController: @unchecked Sendable {
     guard case .block(let format, _, _) = filesystem.type, format == "ext4" else {
       throw ContainerizationError(
         .unsupported,
-        message: "container-krun-runtime v0.1 requires an ext4 block \(name)"
+        message: "container-krun-runtime requires an ext4 block \(name)"
       )
     }
   }
@@ -680,7 +671,7 @@ public final class KrunVMController: @unchecked Sendable {
       {
         return control
       }
-      guard helper.isRunning else {
+      guard helper.status != .exited else {
         let log = (try? String(contentsOf: helperLogPath, encoding: .utf8)) ?? ""
         throw ContainerizationError(
           .internalError,
@@ -690,5 +681,69 @@ public final class KrunVMController: @unchecked Sendable {
     } while ContinuousClock.now < deadline
     throw ContainerizationError(
       .timeout, message: "libkrun helper did not connect its control channel within 30 seconds")
+  }
+}
+
+protocol KrunGuestMountAgent: Sendable {
+  func mkdir(path: String, all: Bool, perms: UInt32) async throws
+  func mount(_ mount: ContainerizationOCI.Mount) async throws
+  func umount(path: String, flags: Int32) async throws
+  func relaySocket(port: UInt32, configuration: UnixSocketConfiguration) async throws
+  func stopSocketRelay(configuration: UnixSocketConfiguration) async throws
+  func sync() async throws
+  func deleteProcess(id: String, containerID: String?) async throws
+}
+
+extension Vminitd: KrunGuestMountAgent {}
+
+/// Records only successful acquisitions so partial boot and shutdown unwind identically.
+struct KrunGuestResources: Sendable {
+  private var mounts: [String] = []
+  private var relays: [UnixSocketConfiguration] = []
+
+  mutating func mount(_ agent: any KrunGuestMountAgent, _ mount: ContainerizationOCI.Mount) async throws {
+    try await agent.mkdir(path: mount.destination, all: true, perms: 0o755)
+    try await agent.mount(mount)
+    mounts.append(mount.destination)
+  }
+
+  mutating func startRelays(_ requests: [KrunUnixSocketRelay], agent: any KrunGuestMountAgent) async throws {
+    for relay in requests {
+      try await agent.relaySocket(port: relay.port, configuration: relay.configuration)
+      relays.append(relay.configuration)
+    }
+  }
+
+  /// Shares one deadline across the cancellable guest RPCs, including partial boot.
+  func teardown(
+    agent: any KrunGuestMountAgent, log: Logger, initID: String? = nil, timeout: Duration = .seconds(5)
+  ) async {
+    await withTaskGroup(of: Bool.self) { group in
+      group.addTask {
+        for relay in relays.reversed() {
+          guard !Task.isCancelled else { return false }
+          try? await agent.stopSocketRelay(configuration: relay)
+        }
+        for path in mounts.reversed() {
+          guard !Task.isCancelled else { return false }
+          try? await agent.umount(path: path, flags: 0)
+        }
+        guard !Task.isCancelled else { return false }
+        try? await agent.sync()
+        if let initID, !Task.isCancelled {
+          try? await agent.deleteProcess(id: initID, containerID: initID)
+        }
+        return true
+      }
+      group.addTask {
+        try? await Task.sleep(for: timeout)
+        return false
+      }
+      let finished = await group.next()
+      group.cancelAll()
+      if finished != true {
+        log.warning("guest teardown interrupted, continuing host cleanup")
+      }
+    }
   }
 }

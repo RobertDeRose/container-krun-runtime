@@ -3,9 +3,11 @@ import ContainerizationError
 import Foundation
 import KrunVMMProtocol
 
-/// Translate an Apple-owned attachment into native libkrun configuration.
-/// No network allocation, packet helper, or second IPAM lives in the runtime.
+/// Translates Apple network allocations into native libkrun interfaces.
 public enum KrunVMNetBackend {
+  /// Derives the subnet and offloads for one allocation-only attachment.
+  ///
+  /// - Throws: An error for an unsupported host or variant, or a missing MAC address.
   public static func configuration(for attachment: Attachment) throws -> KrunNetworkConfig {
     #if !os(macOS)
       throw KrunFeatureGate.unsupported("networking outside macOS")

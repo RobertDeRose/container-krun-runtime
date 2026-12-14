@@ -2,6 +2,11 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+# shellcheck source=scripts/libkrun_config.sh
+source "$root/scripts/libkrun_config.sh"
+version="$(libkrun_setting VERSION)"
+features="$(libkrun_setting FEATURES)"
+read -r -a make_features <<<"$features"
 cd "$root"
 
 [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]] || {
@@ -57,7 +62,7 @@ git status --short >"$run_dir/runtime-git-status.txt"
 git -C "$libkrun" status --short >"$run_dir/libkrun-git-status.txt"
 git -C "$libkrun" log -5 --decorate --oneline >"$run_dir/libkrun-log.txt"
 
-libkrun_dylib="$libkrun/target/release/libkrun.1.19.4.dylib"
+libkrun_dylib="$libkrun/target/release/libkrun.$version.dylib"
 if [[ ! -r "$libkrun_dylib" ]]; then
   echo "expected built libkrun is missing: $libkrun_dylib" | tee "$run_dir/preflight.txt" >&2
   echo "Run through the mise validation task so its libkrun dependency builds first." | tee -a "$run_dir/preflight.txt" >&2
@@ -83,7 +88,7 @@ if [[ "$status" -eq 0 ]]; then
     MACOSX_DEPLOYMENT_TARGET=26.0 \
     SDKROOT="$sdkroot" \
     KRUN_TEST_BASE_DIR="$test_artifacts" \
-    make -C "$libkrun" BLK=1 NET=1 test \
+    make -C "$libkrun" "${make_features[@]}" test \
       TEST=vsock-host-dial TEST_FLAGS="--keep-all" \
       2>&1 | tee "$run_dir/test-output.txt"
   status=${PIPESTATUS[0]}

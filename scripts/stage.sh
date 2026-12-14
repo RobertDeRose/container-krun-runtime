@@ -5,26 +5,26 @@
 set -euo pipefail
 [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]] || { echo "stage on Apple Silicon macOS" >&2; exit 1; }
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+# shellcheck source=scripts/libkrun_config.sh
+source "$root/scripts/libkrun_config.sh"
+version="$(libkrun_setting VERSION)"
 source_dir="$root/.build-deps/libkrun"
 build="$root/.build/release"
-dylib="$source_dir/target/release/libkrun.1.19.4.dylib"
+dylib="$source_dir/target/release/libkrun.$version.dylib"
 provenance="$source_dir/target/release/native-vmnet.provenance"
 stage="$root/dist/staging/container-krun-runtime"
 
 [[ -x "$build/container-krun-runtime" && -x "$build/container-krun-vmm-helper" ]] || {
   echo "Run mise run release:build first" >&2; exit 1;
 }
-source_status() {
-  git -C "$source_dir" status --porcelain=v1 --untracked-files=all -- . ':(exclude).checkout-*'
-}
-[[ -f "$provenance" && -z "$(source_status)" ]] || {
+[[ -f "$provenance" && -z "$(libkrun_source_status "$source_dir")" ]] || {
   echo "Run mise run libkrun with a committed patch in .build-deps/libkrun first" >&2
-  source_status >&2
+  libkrun_source_status "$source_dir" >&2
   exit 1
 }
 recorded_commit="$(awk -F= '$1=="commit" {print $2}' "$provenance")"
-recorded_sha="$(awk -F= '$1=="source_build_sha256" {print $2}' "$provenance")"
-[[ "$recorded_commit" == "$(git -C "$source_dir" rev-parse HEAD)" && "$recorded_sha" == "$(shasum -a 256 "$dylib" | awk '{print $1}')" ]] || {
+verify_libkrun_hash "$dylib" "$provenance" source_build_sha256
+[[ "$recorded_commit" == "$(git -C "$source_dir" rev-parse HEAD)" ]] || {
   echo "libkrun checkout/build changed after provenance capture; rebuild first" >&2; exit 1;
 }
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate established PTY resize delivery; diagnose CLI startup separately."""
+"""Checks established PTY resize delivery and diagnoses CLI startup separately."""
 
 import argparse
 from collections.abc import Callable, Sequence
@@ -82,19 +82,22 @@ exit 1
 
 
 def report(message: str) -> None:
+    """Prints a timestamped probe event immediately."""
     stamp = datetime.now(UTC).isoformat(timespec="milliseconds")
     print(f"{stamp} monotonic={time.monotonic():.6f} {message}", flush=True)
 
 
 class PTYOutput:
-    """Keep partial lines across reads; only complete lines satisfy a handshake."""
+    """Buffers partial reads so only complete lines satisfy a handshake."""
 
     def __init__(self, fd: int) -> None:
+        """Borrows the PTY descriptor and starts with an empty line buffer."""
         self.fd = fd
         self.pending = bytearray()
         self.eof = False
 
     def read(self, timeout: float) -> list[str]:
+        """Returns complete lines, preserving a trailing fragment for the next read."""
         if self.eof:
             time.sleep(timeout)
             return []
@@ -123,6 +126,7 @@ class PTYOutput:
         return lines
 
     def wait_for(self, predicate: Callable[[str], bool], timeout: float) -> bool:
+        """Waits for a complete matching line until timeout or end of stream."""
         deadline = time.monotonic() + timeout
         while not self.eof:
             remaining = deadline - time.monotonic()
@@ -134,6 +138,7 @@ class PTYOutput:
 
 
 def wait_for_exit(pid: int, output: PTYOutput, timeout: float) -> int | None:
+    """Drains PTY output and returns the raw child status or None on timeout."""
     deadline = time.monotonic() + timeout
     while True:
         waited, status = os.waitpid(pid, os.WNOHANG)
@@ -159,6 +164,19 @@ def cleanup_child(
     term_timeout: float = 1.0,
     kill_timeout: float = 2.0,
 ) -> tuple[int | None, bool]:
+    """Drains PTY output while waiting for the child to exit.
+
+    Args:
+        pid: Child process to reap.
+        output: PTY reader for the child.
+        exit_timeout: Seconds allowed for normal exit.
+        term_timeout: Seconds to wait after SIGTERM.
+        kill_timeout: Seconds to wait after SIGKILL.
+
+    Returns:
+        A pair containing the raw wait status, or None if the child was not
+        reaped, and whether cleanup attempted to send a termination signal.
+    """
     status = wait_for_exit(pid, output, exit_timeout)
     forced = False
     for sig, timeout in ((signal.SIGTERM, term_timeout), (signal.SIGKILL, kill_timeout)):
@@ -179,6 +197,7 @@ def cleanup_child(
 
 
 def request_resize(pid: int, fd: int, size: tuple[int, int], label: str) -> None:
+    """Changes the PTY geometry and notifies the CLI of the new window size."""
     termios.tcsetwinsize(fd, size)
     actual = termios.tcgetwinsize(fd)
     report(f"{label} ioctl requested={size} observed={actual} cli_pid={pid}")
@@ -189,6 +208,7 @@ def request_resize(pid: int, fd: int, size: tuple[int, int], label: str) -> None
 
 
 def observe_startup(pid: int, fd: int, output: PTYOutput, timeout: float) -> str | None:
+    """Returns a diagnostic for a missed first resize even if a retry recovers."""
     request_resize(pid, fd, TARGET_SIZE, "first_attempt")
 
     def matched(line: str) -> bool:
@@ -223,8 +243,8 @@ def observe_compatibility(
     setup_interval: float,
     resize_timeout: float,
 ) -> None:
-    # Resends are permitted only here, to establish the CLI-to-guest path.
-    # Readiness text or a fixed sleep is not evidence of listener readiness.
+    """Retries setup only, then requires one confirmation per measured resize."""
+    # Readiness text alone cannot confirm that the CLI listens for SIGWINCH.
     deadline = time.monotonic() + setup_timeout
     request_resize(pid, fd, SETUP_SIZE, "setup")
     attempts = 1
@@ -262,6 +282,25 @@ def run_probe(
     term_timeout: float = 1.0,
     kill_timeout: float = 2.0,
 ) -> int:
+    """Runs a CLI command on a PTY and verifies guest resize notifications.
+
+    Args:
+        command: Executable and arguments for the guest probe.
+        mode: Established-session compatibility or strict startup diagnostics.
+        ready_timeout: Seconds allowed for the guest readiness line.
+        setup_timeout: Seconds allowed to confirm the compatibility setup size.
+        setup_interval: Seconds between setup notifications.
+        resize_timeout: Seconds allowed for each measured resize.
+        exit_timeout: Grace period in seconds for normal child exit.
+        term_timeout: Seconds to wait after SIGTERM.
+        kill_timeout: Seconds to wait after SIGKILL.
+
+    Returns:
+        Zero for a clean pass, one for a failed check or forced cleanup.
+
+    Raises:
+        ValueError: The command, mode or setup timing is invalid.
+    """
     if not command:
         raise ValueError("probe command must not be empty")
     if mode not in ("compatibility", "startup"):
@@ -321,6 +360,7 @@ def run_probe(
 
 
 def main() -> int:
+    """Runs the requested probe against an existing container."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("container_id", help="Existing running test container")
     parser.add_argument(

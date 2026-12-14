@@ -26,22 +26,14 @@ enum KrunUnixSocketRelays {
   static func make(
     config: ContainerConfiguration,
     dynamicEnv: [String: String],
-    rootPath: String,
-    volumeAttachments: [KrunVolumeAttachment],
-    virtioFSShares: [KrunVirtioFSShare] = []
+    paths: KrunContainerPath
   ) throws -> [KrunUnixSocketRelay] {
     var relays: [KrunUnixSocketRelay] = []
     relays.reserveCapacity(config.publishedSockets.count + (config.ssh ? 1 : 0))
 
     for published in config.publishedSockets {
       let containerPath = URL(filePath: published.containerPath.string)
-      let guestPath = KrunContainerPath.resolve(
-        config: config,
-        rootPath: rootPath,
-        volumeAttachments: volumeAttachments,
-        virtioFSShares: virtioFSShares,
-        path: containerPath
-      ).url
+      let guestPath = try paths.resolve(containerPath).url
       try validateGuestSocketPath(guestPath.path)
 
       let hostPath = published.hostPath.string
@@ -130,23 +122,6 @@ enum KrunUnixSocketRelays {
         }
       }
     #endif
-  }
-
-  static func start(_ relays: [KrunUnixSocketRelay], agent: Vminitd) async throws {
-    do {
-      for relay in relays {
-        try await agent.relaySocket(port: relay.port, configuration: relay.configuration)
-      }
-    } catch {
-      await stop(relays, agent: agent)
-      throw error
-    }
-  }
-
-  static func stop(_ relays: [KrunUnixSocketRelay], agent: Vminitd) async {
-    for relay in relays.reversed() {
-      try? await agent.stopSocketRelay(configuration: relay.configuration)
-    }
   }
 
   static func cleanupHostPaths(_ relays: [KrunUnixSocketRelay]) {

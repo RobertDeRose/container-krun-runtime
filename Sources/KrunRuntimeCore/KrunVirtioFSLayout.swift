@@ -74,8 +74,4 @@ enum KrunVirtioFSLayout {
 
     return shares
   }
-
-  static func ociMounts(_ shares: [KrunVirtioFSShare]) -> [ContainerizationOCI.Mount] {
-    shares.map(\.ociMount)
-  }
 }

@@ -176,9 +176,9 @@ wait_for_system() {
 }
 
 if ((INSTALL_KRUN)); then
-  # Profiling intentionally uses local commits on top of the pinned libkrun checkout. Running the
-  # normal libkrun task dependency chain can refresh libkrun:checkout when mise.toml changes, which
-  # destroys those commits. Run the existing build/install task bodies without their dependencies.
+  # Preserve the instrumented checkout and compare both stages of the build.
+  # shellcheck source=scripts/libkrun_config.sh
+  source scripts/libkrun_config.sh
   libkrun_head_before=$(git -C .build-deps/libkrun rev-parse HEAD)
   rm -f .build-deps/libkrun/target/release/libkrun.*.dylib
   run_bounded "$INSTALL_TIMEOUT_SECONDS" mise run --skip-deps libkrun
@@ -190,10 +190,6 @@ if ((INSTALL_KRUN)); then
   built_libkrun=$(find .build-deps/libkrun/target/release -maxdepth 1 -name 'libkrun.*.dylib' -print -quit)
   [[ -r "$built_libkrun" ]] || { echo "instrumented libkrun dylib was not produced" >&2; exit 1; }
 
-  # libkrun is rebuilt independently, but the Swift executables are unchanged by profiling. Preserve
-  # their known-good signatures instead of force re-signing them: macOS can reject an ad-hoc signature
-  # at exec time even when userspace codesign verification succeeds. The normal sign task is safe here
-  # because its only dependency is release:build, which has already been run without the libkrun graph.
   run_bounded "$INSTALL_TIMEOUT_SECONDS" mise run --skip-deps release:build
   run_bounded "$INSTALL_TIMEOUT_SECONDS" mise run --skip-deps sign
   build_dir=".build/release"
@@ -208,22 +204,15 @@ if ((INSTALL_KRUN)); then
   codesign --verify --strict --verbose=2 "$helper_binary"
 
   run_bounded "$INSTALL_TIMEOUT_SECONDS" mise run --skip-deps install
-  install_root=$(python3 scripts/install_root.py)
+  install_root=$(scripts/setup.sh --print-prefix)
   plugin_dir="$install_root/libexec/container-plugins/container-krun-runtime"
   installed_runtime="$plugin_dir/bin/container-krun-runtime"
   installed_helper="$plugin_dir/bin/container-krun-vmm-helper"
   installed_libkrun="$plugin_dir/lib/libkrun.dylib"
   provenance="$plugin_dir/lib/libkrun.provenance"
   [[ -r "$provenance" ]] || { echo "installed libkrun provenance is missing" >&2; exit 1; }
-  built_libkrun_sha=$(shasum -a 256 "$built_libkrun" | awk '{print $1}')
-  installed_libkrun_sha=$(awk -F= '$1 == "sha256" {print $2; exit}' "$provenance")
-  [[ -n "$installed_libkrun_sha" ]] || { echo "installed libkrun provenance has no sha256" >&2; exit 1; }
-  [[ "$installed_libkrun_sha" == "$built_libkrun_sha" ]] || {
-    echo "installed libkrun provenance does not match the instrumented build" >&2
-    echo "built:     $built_libkrun_sha" >&2
-    echo "installed: $installed_libkrun_sha" >&2
-    exit 1
-  }
+  verify_libkrun_hash "$built_libkrun" "$provenance" source_build_sha256
+  verify_libkrun_hash "$installed_libkrun" "$provenance" sha256
 
   {
     for path in "$installed_runtime" "$installed_helper" "$installed_libkrun"; do
@@ -298,7 +287,7 @@ run_bounded "$COMMAND_TIMEOUT_SECONDS" \
 if ! run_bounded "$COMMAND_TIMEOUT_SECONDS" container start "$WARM_ID" >"$OUT/warm-start.txt" 2>&1; then
   capture_failure_diagnostics "$WARM_ID" "warm"
   run_bounded 5 container system status --format json >"$OUT/system-status-after-warm-failure.json" 2>&1 || true
-  install_root=$(python3 scripts/install_root.py 2>/dev/null || true)
+  install_root=$(scripts/setup.sh --print-prefix 2>/dev/null || true)
   if [[ -n "$install_root" ]]; then
     provenance="$install_root/libexec/container-plugins/container-krun-runtime/lib/libkrun.provenance"
     [[ ! -r "$provenance" ]] || cp "$provenance" "$OUT/installed-libkrun.provenance"

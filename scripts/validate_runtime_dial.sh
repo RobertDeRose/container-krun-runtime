@@ -43,58 +43,22 @@ done
 
 STAMP="$(date -u '+%Y%m%dT%H%M%SZ')"
 ID="krun-dial-${STAMP}-$$"
-OUT="$RESULT_ROOT/runtime-dial-${STAMP}-$$"
+RESULT_DIR="$RESULT_ROOT/runtime-dial-${STAMP}-$$"
 ARCHIVE="$RESULT_ROOT/container-krun-runtime-runtime-dial-${STAMP}-$$.tar.gz"
-mkdir -p "$OUT"
-PASSES=0
-FAILURES=0
+mkdir -p "$RESULT_DIR"
 
-pass() { PASSES=$((PASSES + 1)); echo "PASS: $*" | tee -a "$OUT/results.txt"; }
-fail() { FAILURES=$((FAILURES + 1)); echo "FAIL: $*" | tee -a "$OUT/results.txt" >&2; }
-run() {
-  local name="$1"
-  shift
-  {
-    printf '$'
-    printf ' %q' "$@"
-    printf '\n'
-    "$@"
-    local status=$?
-    printf '\nexit_status=%d\n' "$status"
-    return "$status"
-  } >"$OUT/$name.txt" 2>&1
-}
-require_run() {
-  local name="$1" label="$2"
-  shift 2
-  if run "$name" "$@"; then
-    pass "$label"
-  else
-    fail "$label"
-    finish
-    exit 1
-  fi
-}
-wait_cleanup() {
-  local deadline=$((SECONDS + 15))
-  while ((SECONDS < deadline)); do
-    if ! /bin/ps -axo command= | grep -F -- "$ID" \
-      | grep -Eq 'container-krun-runtime|container-krun-vmm-helper'; then
-      return 0
-    fi
-    sleep 0.2
-  done
-  return 1
-}
+# shellcheck source=scripts/validation_common.sh
+source "$(dirname "${BASH_SOURCE[0]}")/validation_common.sh"
+
 capture_diagnostics() {
   local label="$1"
-  local status_file="$OUT/system-status-$label.json"
+  local status_file="$RESULT_DIR/system-status-$label.json"
   local app_root log_root bundle_root path
 
-  container inspect "$ID" >"$OUT/container-inspect-$label.txt" 2>&1 || true
-  /bin/ps -axo pid=,ppid=,etime=,rss=,command= >"$OUT/processes-$label.txt" 2>&1 || true
+  container inspect "$ID" >"$RESULT_DIR/container-inspect-$label.txt" 2>&1 || true
+  /bin/ps -axo pid=,ppid=,etime=,rss=,command= >"$RESULT_DIR/processes-$label.txt" 2>&1 || true
   container system status --format json >"$status_file" 2>&1 || true
-  container system logs --debug --last 10m >"$OUT/system-logs-$label.txt" 2>&1 || true
+  container system logs --debug --last 10m >"$RESULT_DIR/system-logs-$label.txt" 2>&1 || true
 
   app_root="$(python3 - "$status_file" <<'PY'
 import json,sys
@@ -121,19 +85,19 @@ PY
     bundle_root="$app_root/containers/$ID"
     for path in "$bundle_root"/krun-vmm.log "$bundle_root"/container.log "$bundle_root"/krun-vmm.json; do
       [[ -r "$path" ]] || continue
-      cp "$path" "$OUT/$label-$(basename "$path")"
+      cp "$path" "$RESULT_DIR/$label-$(basename "$path")"
     done
   fi
   if [[ -n "$log_root" && -r "$log_root/$RUNTIME-$ID.log" ]]; then
-    cp "$log_root/$RUNTIME-$ID.log" "$OUT/runtime-plugin-$label.log"
+    cp "$log_root/$RUNTIME-$ID.log" "$RESULT_DIR/runtime-plugin-$label.log"
   fi
 }
 finish() {
   local install_root plugin_provenance
-  install_root="$(python3 scripts/install_root.py 2>/dev/null || true)"
+  install_root="$(scripts/setup.sh --print-prefix 2>/dev/null || true)"
   plugin_provenance="$install_root/libexec/container-plugins/container-krun-runtime/lib/libkrun.provenance"
   if [[ -r "$plugin_provenance" ]]; then
-    cp "$plugin_provenance" "$OUT/installed-libkrun.provenance"
+    cp "$plugin_provenance" "$RESULT_DIR/installed-libkrun.provenance"
   fi
   {
     echo "runtime=$RUNTIME"
@@ -146,12 +110,12 @@ finish() {
     echo "runtime_git_head=$(git rev-parse HEAD 2>/dev/null || true)"
     echo "libkrun_git_head=$(git -C .build-deps/libkrun rev-parse HEAD 2>/dev/null || true)"
     echo "container_version=$(container --version 2>&1 || true)"
-  } >"$OUT/SUMMARY.txt"
-  container list --all >"$OUT/container-list-final.txt" 2>&1 || true
+  } >"$RESULT_DIR/SUMMARY.txt"
+  container list --all >"$RESULT_DIR/container-list-final.txt" 2>&1 || true
   /bin/ps -axo pid=,ppid=,etime=,rss=,command= \
     | grep -E 'container-krun-runtime|container-krun-vmm-helper' \
-    | grep -v grep >"$OUT/runtime-processes-final.txt" || true
-  tar -czf "$ARCHIVE" -C "$RESULT_ROOT" "$(basename "$OUT")"
+    | grep -v grep >"$RESULT_DIR/runtime-processes-final.txt" || true
+  tar -czf "$ARCHIVE" -C "$RESULT_ROOT" "$(basename "$RESULT_DIR")"
   echo "archive: $ARCHIVE"
 }
 cleanup() {
@@ -166,7 +130,7 @@ trap cleanup EXIT INT TERM
   echo "runtime=$RUNTIME"
   echo "image=$IMAGE"
   echo "network=$NETWORK"
-} >"$OUT/environment.txt"
+} >"$RESULT_DIR/environment.txt"
 
 if ((INSTALL)); then
   require_run mise_check "mise run check" mise run check
@@ -210,7 +174,7 @@ time.sleep(300)
 PY
 )
 
-if run start \
+if run_capture start \
   container run -d --name "$ID" --runtime "$RUNTIME" --network "$NETWORK" \
     "$IMAGE" python3 -u -c "$PY_SERVER" "$PORT"; then
   pass "dial test container started"
@@ -223,11 +187,11 @@ fi
 
 ready_deadline=$((SECONDS + 20))
 while ((SECONDS < ready_deadline)); do
-  container logs "$ID" >"$OUT/guest-listener.txt" 2>&1 || true
-  grep -Fq "READY $PORT" "$OUT/guest-listener.txt" && break
+  container logs "$ID" >"$RESULT_DIR/guest-listener.txt" 2>&1 || true
+  grep -Fq "READY $PORT" "$RESULT_DIR/guest-listener.txt" && break
   sleep 0.2
 done
-if grep -Fq "READY $PORT" "$OUT/guest-listener.txt"; then
+if grep -Fq "READY $PORT" "$RESULT_DIR/guest-listener.txt"; then
   pass "guest AF_VSOCK listener ready"
 else
   fail "guest AF_VSOCK listener ready"
@@ -238,7 +202,7 @@ fi
 
 capture_diagnostics before-dial
 
-if run runtime_client_probe env \
+if run_capture runtime_client_probe env \
   KRUN_RUNTIME_DIAL_CONTAINER_ID="$ID" \
   KRUN_RUNTIME_DIAL_RUNTIME="$RUNTIME" \
   KRUN_RUNTIME_DIAL_PORT="$PORT" \
@@ -249,18 +213,18 @@ else
   fail "RuntimeClient.dial bidirectional/repeat/failure-recovery probe"
 fi
 
-container logs "$ID" >"$OUT/guest-listener-after-probe.txt" 2>&1 || true
-if grep -Fq 'EXCHANGE 1 OK' "$OUT/guest-listener-after-probe.txt" \
-  && grep -Fq 'EXCHANGE 2 OK' "$OUT/guest-listener-after-probe.txt" \
-  && grep -Fq 'EXCHANGE 3 OK' "$OUT/guest-listener-after-probe.txt" \
-  && grep -Fq 'DONE' "$OUT/guest-listener-after-probe.txt"; then
+container logs "$ID" >"$RESULT_DIR/guest-listener-after-probe.txt" 2>&1 || true
+if grep -Fq 'EXCHANGE 1 OK' "$RESULT_DIR/guest-listener-after-probe.txt" \
+  && grep -Fq 'EXCHANGE 2 OK' "$RESULT_DIR/guest-listener-after-probe.txt" \
+  && grep -Fq 'EXCHANGE 3 OK' "$RESULT_DIR/guest-listener-after-probe.txt" \
+  && grep -Fq 'DONE' "$RESULT_DIR/guest-listener-after-probe.txt"; then
   pass "guest observed three completed vsock connections"
 else
   fail "guest observed three completed vsock connections"
 fi
 
-if run post_dial_health container exec "$ID" python3 -c 'print("dial-health-ok")' \
-  && grep -Fq 'dial-health-ok' "$OUT/post_dial_health.txt"; then
+if run_capture post_dial_health container exec "$ID" python3 -c 'print("dial-health-ok")' \
+  && grep -Fq 'dial-health-ok' "$RESULT_DIR/post_dial_health.txt"; then
   pass "container remains usable after dial failure and recovery"
 else
   fail "container remains usable after dial failure and recovery"
@@ -268,9 +232,9 @@ fi
 
 capture_diagnostics after-dial
 
-if run stop container stop "$ID"; then pass "container stopped"; else fail "container stopped"; fi
-if run delete container delete "$ID"; then pass "container deleted"; else fail "container deleted"; fi
-if wait_cleanup; then pass "runtime/helper cleanup"; else fail "runtime/helper cleanup"; fi
+if run_capture stop container stop "$ID"; then pass "container stopped"; else fail "container stopped"; fi
+if run_capture delete container delete "$ID"; then pass "container deleted"; else fail "container deleted"; fi
+if wait_for_runtime_cleanup "$ID"; then pass "runtime/helper cleanup"; else fail "runtime/helper cleanup"; fi
 capture_diagnostics after-delete
 
 finish

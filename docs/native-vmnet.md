@@ -1,239 +1,165 @@
-# Native libkrun vmnet: one-NIC integration slice
+# Native libkrun networking
 
-This development slice requires macOS 26 or newer, a macOS 26+ SDK, and the
-coordinated libkrun patch applied to the managed pinned checkout. It targets the unmodified Apple
-Container 1.5.0 CLI. It does not use the old direct-bridge WIP branch.
+On Apple Silicon with macOS 26 or newer, Apple Container supplies the address,
+MAC, hostname and lifetime of each `allocationOnly` attachment. The runtime keeps
+the allocation session open and passes the subnet and MAC to
+`krun_add_net_vmnet_shared`. See [network selection](design.md#networking) for
+default and explicit networks.
 
-The runtime still asks Apple's network service for an `allocationOnly` attachment
-and keeps its XPC allocation session open. Apple chooses the address, MAC, hostname,
-and attachment lifetime. The existing managed `krun` network resolution remains
-unchanged. The runtime passes the assigned subnet and MAC to
-`krun_add_net_vmnet_shared`, not `krun_add_net_unixgram`.
-
-libkrun starts an isolated shared-mode vmnet interface in each VMM process. The
-runtime advertises guest TX checksum and TCPv4 segmentation support; libkrun
-completes those operations in software before sending ordinary raw Ethernet to
-vmnet. vmnet's own checksum/TSO mode remains disabled. Matching interfaces use the
-same Apple-owned allocationOnly subnet without taking an exclusive
-`vmnet_network_ref` reservation,
-so concurrent VMM processes can coexist on that subnet. The guest remains
-statically configured from Apple's attachment and does not run a DHCP client; the
-shared-mode vmnet DHCP service is not used by the runtime. libkrun's internal
-anonymous socket pair carries raw Ethernet to the existing virtio-net implementation;
-there is no external packet helper, named packet socket, or silent fallback. Native
-setup failure is a startup failure.
+One VMM helper creates an isolated shared-mode vmnet interface per allocation
+in request order, up to 16. Matching VMs can share the same Apple-managed subnet.
+The guest uses static addresses from Apple. It does not request a DHCP lease.
+The runtime requests bidirectional checksum and TCP segmentation offloads for
+IPv4 and IPv6 (feature mask `6531`). The pinned libkrun fork enables checksum
+and TSO in vmnet and defaults to direct transmit and receive. UDP fragmentation
+offload stays disabled. A native setup failure aborts startup.
 
 ## Privilege boundary
 
-The plugin itself continues running as the Apple Container user. For a networked
-VM it invokes only this executable through noninteractive sudo:
+The plugin runs as the Apple Container user. A networked VM starts the
+protected helper through noninteractive sudo. Setup authorizes the installing
+user to run this executable.
 
-```
+```text
 /Library/PrivilegedHelperTools/com.github.robertderose.container-krun-runtime/bin/container-krun-vmm-helper
 ```
 
-The installer explicitly authorizes the installing user to run that protected
-helper without another password prompt. The helper and its libkrun copy are
-root-owned, have no group/other write access, and are protected from ACL write
-grants. The installer rejects non-system dynamic-library dependencies, rewrites
-system Swift library references to absolute system locations, removes rpaths,
-and signs the final images. It does not install a setuid development executable.
+Staging rewrites system Swift library references to absolute paths, removes
+run paths, audits dependencies and signs the images. Setup copies these files
+into the plugin and installs a root-owned helper and library. It checks
+ownership, permissions and ACLs on the protected paths.
 
-The privileged helper accepts only a bounded caller-owned regular `krun-vmm.json`
-file, checks its fixed executable/library locations and their ancestors, and uses
-`krun_create_ctx2(KRUN_CTX_NO_DEFAULT_FIRMWARE)`. Ordinary `krun_create_ctx` can
-search for libkrunfw; the new context flag prevents that implicit library load
-while privileged. Logging does not read environment-based configuration.
+The helper checks the fixed executable and library paths and accepts a bounded
+caller-owned regular `krun-vmm.json`. It creates a context with
+`KRUN_CTX_NO_DEFAULT_FIRMWARE` so libkrun does not search for firmware libraries.
+After creating the native interfaces, it clears supplementary groups, switches
+real and effective GID and UID to the caller and verifies it cannot regain root.
+Only then does it configure disks, kernel, shares, console and CPUs. Logs identify
+the actual VMM PID separately from the sudo monitor.
 
-After the native interface is created, the helper clears supplementary groups,
-sets real/effective GID and UID to the sudo caller, and checks that regaining
-UID/GID zero is denied. Only then does it configure guest disks, kernel, virtiofs,
-console paths, and vCPUs. It logs its real PID and identity, rather than treating
-the sudo monitor's PID/identity as the VMM's. `--network none` uses the ordinary
-unprivileged packaged helper; it still requires the coordinated libkrun ABI.
+A networkless VM uses the bundled helper directly. `LIBKRUN_DYLIB` can override
+the library for networkless development. Networked VMs require the fixed
+protected library and reject conflicting overrides.
 
-`LIBKRUN_DYLIB` cannot select a user-writable library for native setup. Install the
-selected fork into the protected location instead. Networkless development may
-still use the existing override.
+## Helper scheduling
 
-## Helper scheduling: a launchd job of its own
+A Standard launchd job constrains its descendants' scheduling, including
+processes started through sudo. The runtime starts a separate Interactive job
+for each VM to keep vCPU and device threads responsive under host load.
 
-Apple Container starts runtime plugins as Standard launchd jobs. launchd applies
-a scheduling clamp to such a job, and every process the job spawns inherits it,
-including through sudo. A helper spawned directly by the plugin therefore runs
-its vCPU and device threads below ordinary user work. On an idle host this is
-invisible. When the host is busy, the guest is starved: under ten host busy
-loops, a guest CPU-bound loop runs an order of magnitude slower than at idle. Apple's own VM
-process does not slow down, because launchd spawns it as an XPC service.
+1. Write the mode-0600 `krun-vmm.plist` in the container bundle. The label is
+   `com.github.robertderose.container-krun-runtime.vmm.<id>` with unsupported
+   characters replaced by `_`. The job specifies `RunAtLoad` and a five-second
+   `ExitTimeOut`.
+2. Listen on `/tmp/ckr-<prefix>-<suffix>/vmm` inside the private socket directory.
+   Pass this path in `krun-vmm.json` and direct job output to `krun-vmm.log`.
+3. Remove any stale job with the same label and bootstrap the job in `gui/<uid>`.
+4. Accept the connection after privilege drop. The peer must have the runtime
+   user's effective UID. The handshake has a 30-second deadline. Guest agent
+   readiness is a [separate check](design.md#boot-lifecycle).
+5. On shutdown, remove the job. Launchd sends SIGTERM and escalates to SIGKILL
+   after its grace period. The runtime logs bootout errors and surviving helpers.
 
-The clamp cannot be lifted from inside the job. Thread QoS classes, the
-`TASK_CATEGORY_POLICY` foreground role, a negative nice value set as root, and
-`posix_spawnattr_setprocesstype_np` all leave the helper clamped. A job that
-launchd starts with `ProcessType` set to `Interactive` is not clamped, and
-neither are its children.
+## Installation and provenance
 
-So the runtime launches the helper as its own job:
+Follow the [source installation steps](../README.md#from-source) to install all
+components together. Building needs the macOS 26+ SDK. Use the mise environment
+for Python 3.11+ when running checks or collectors.
 
-1. It writes `krun-vmm.plist` into the container's bundle with mode 0600. The
-   job label is `com.github.robertderose.container-krun-runtime.vmm.<container id>`,
-   with characters launchd does not accept replaced by `_`. The plist sets
-   `ProcessType` to `Interactive` and `RunAtLoad`, and `ExitTimeOut` to 5
-   seconds.
-2. It bootstraps the job into the caller's `gui/<uid>` domain. A stale job with
-   the same label is booted out first.
-3. A launchd job cannot inherit the plugin's socket pair. So the runtime listens
-   on a named Unix socket, `vmm` in the container bundle. The socket is created
-   under umask 0077, and its `controlSocketPath` is passed in `krun-vmm.json`.
-4. After dropping privileges, the helper connects to the socket and installs
-   the connection as its control channel. The runtime accepts only a peer whose
-   effective UID is its own. It waits up to 30 seconds and fails early if the
-   job exits.
-5. To stop the VM, the runtime boots out the job. launchd sends SIGTERM and,
-   after `ExitTimeOut`, SIGKILL.
+`scripts/fetch_libkrun.sh` populates `.build-deps/libkrun` from the pin in
+`mise.toml`. The build uses the existing checkout and records the actual revision.
+Commit experimental libkrun changes in that checkout before building. Fetching
+the pin again can switch a clean checkout away from a local experiment.
 
-The native job runs `sudo -n` with the protected helper, as before. A
-networkless job runs the packaged helper directly with the plugin's environment.
-
-## Build and install the managed patched dependency
-
-`scripts/fetch_libkrun.sh` checks out the libkrun fork at `LIBKRUN_BASE_COMMIT`
-from `mise.toml` into `.build-deps/libkrun`. That commit already carries the native
-vmnet backend; to try a libkrun change, commit it in that checkout, so provenance
-can identify the exact source revision.
-
-From the runtime checkout:
-
-```bash
-scripts/fetch_libkrun.sh
-mise install
-mise run check
-container system stop
-mise run native:install
-container system start
-```
-
-`mise run native:install` builds and stages the same package a release ships, then
-runs its `container-krun-runtime-setup`, which requests sudo for the protected
-installation. Inspect the changes before approving it. The system stop interrupts
-running containers; finish other container work first. No kernel/initfs or Apple
-CLI patch is needed.
-
-The libkrun task uses `.build-deps/libkrun`, requires intentional source changes
-to be committed, and records its actual HEAD and build hash. The repository-owned
-`.checkout-*` mise stamp is ignored when determining whether libkrun source is clean.
-Staging records
-the final signed/normalized dylib and helper hashes separately from the original
-build hash. LLVM, lld, and xz remain build dependencies; `vmnet-helper` is not a
-native-backend dependency.
-
-A failed install does not restart Apple Container automatically. Correct the
-reported error and repeat installation before starting the service. Runtime,
-helper, and library changes must be installed together.
+`source_build_sha256` identifies the raw library. `sha256` identifies the
+normalized and signed copy. The helper and runtime have their own hashes.
+A binary-only swap is suitable for isolated diagnostics and can invalidate
+provenance. Reinstall the complete package before acceptance.
 
 ## Run the native gate
 
-```bash
-scripts/validate_native_vmnet.sh
-```
-
-The script does not build, install, change sudo authorization, or restart services.
-It creates one uniquely named container, collects evidence, attempts bounded
-stop/delete cleanup, and writes a `validation-results/krun-native-*.tar.gz` archive
-even if a check fails. All CLI invocations have deadlines with termination and
-kill escalation. Cleanup failures remain failures rather than overwriting the
-original result. Run without concurrently starting unrelated vmnet workloads:
-new external helpers/socket directories are treated as contamination.
-
-The gate requires:
-
-- Matching installed/protected library and helper provenance, native exported ABI
-  symbols, signatures, and a trusted dynamic-loader dependency list.
-- Exactly one `krun_add_net_vmnet_shared` success event backed by
-  `vmnet_start_interface`, no default-firmware load, and an irreversible UID/GID
-  drop before guest configuration/start. The live
-  VMM PID must also have the caller's UID/GID.
-- The exact Apple-assigned IPv4 address, MAC, MTU (when provided), and default route
-  inside the guest; a gateway response; outbound IP traffic; DNS and HTTP.
-- Host-to-guest and guest-to-host TCP round trips with unpredictable exact tokens,
-  plus increasing native receive/transmit counters. The temporary host HTTP
-  server binds only the allocated gateway and serves no host files.
-- No new external `vmnet-helper` or packet-socket directory in sampled process
-  observations, no native lifecycle timeout warning, and no remaining VMM after
-  stop/delete. Sampling is evidence, not a claim of exhaustive process tracing.
-
-Defaults use `alpine:3.20`, `1.1.1.1`, and `example.com`. Override `--image`,
-`--outbound-ip`, `--dns-name`, and `--outbound-url` for a controlled network.
-ICMP filtering, host firewall policy, unavailable registries, and unavailable
-external test endpoints can fail these checks; the archive preserves the exact
-command/output. Do not reinterpret those failures automatically as native success.
-
-Important archive files are `SUMMARY.json`, `results.txt`, `run.json`,
-`libkrun.provenance`, `krun-vmm.json`, `krun-vmm.log`, `container-inspect.txt`,
-`processes-live.txt`, `backend-observations.json`, and the per-traffic-check outputs.
-
-After this gate passes twice consecutively, run the native acceptance collector:
+Run the one-NIC check twice consecutively, then full acceptance. These tasks
+use the installed runtime. Finish unrelated vmnet work first. The collectors
+flag newly observed external packet helpers or legacy socket directories.
 
 ```bash
-scripts/validate_native_vmnet_acceptance.sh
+mise run validate:native-vmnet &&
+  mise run validate:native-vmnet &&
+  mise run validate:native-vmnet:acceptance
 ```
 
-It is the completion gate for the remaining native-network work. It validates two
-concurrent VMs on the same Apple network, a two-NIC container plus partial network
-allocation rollback, published TCP and UDP ports plus partial forwarder rollback,
-and recovery after an abrupt VMM `SIGKILL`. Every VMM helper it starts must run
-as an Interactive launchd job, and that job must be unloaded after stop/delete
-and after the `SIGKILL`. It also rejects production-source
-references to the old `vmnet-helper`, `krun_add_net_unixgram`, and named packet
-socket path.
+The one-NIC task runs `scripts/validate_native_vmnet.sh`. It checks installed
+hashes, signatures, dependencies and symbols, verifies lifecycle events and
+the live VMM identity, and compares the guest address, MAC, MTU and route with
+Apple's allocation. It exercises gateway reachability, outbound IP, DNS, HTTP,
+bidirectional TCP token exchanges and traffic counters. Stop and delete must
+complete and the helper must exit.
 
-By default the acceptance collector then runs the non-superseded regression
-collectors for lifecycle/memory, init, copy, volumes, Unix sockets, virtiofs, logs,
-snapshots, and fail-closed behavior. The native acceptance scenarios replace the
-old helper-specific networking, multiple-network, and port-forwarding collectors.
-Use `--skip-regression` only while iterating on an acceptance failure; a completion
-run must omit it. Every subcollector remains independently archived by its existing
-script, while the acceptance archive records their command output/status.
+Defaults include `alpine:3.20`, `1.1.1.1` and `example.com`. Use `--image`,
+`--outbound-ip`, `--dns-name` and `--outbound-url` with the script for a
+controlled network. A firewall, ICMP filtering or an unavailable endpoint can
+cause a failure. Check the archived command and output.
 
-The stock Container startup-only PTY diagnostic (observed with 1.4.1) may warn during the runtime
-regression; established-session resize remains mandatory. Native validation does
-not weaken or replace that test.
+`scripts/validate_native_vmnet_acceptance.sh` checks concurrent VMs on one
+network, two NICs, explicit selection, reserved-network rejection, TCP and UDP
+publication, partial startup rollback and recovery after killing a test VMM.
+For the custom networks in this test, the saved request and live attachments
+must match the requested IDs in order, including after recovery. The second NIC
+must have a direct subnet route on `eth1` without a gateway next hop. The helper
+must run as an Interactive job and unload on normal and abnormal exit.
+The default test networks span `10.250.40.0/24` through `10.250.42.0/24`.
+Override `--subnet-a`, `--subnet-b` and `--subnet-bad` if those ranges are in use.
 
-Published TCP/UDP ports require the unprivileged runtime process to connect back
-to the guest's vmnet address. On macOS, those backend connections are subject to
-Local Network Privacy. Before creating a `SocketForwarder`, the runtime uses
-Apple's TN3179 link-local UDP technique to proactively trigger the one-time
-permission alert and logs `local network privacy trigger attempted` with the
-number of probe addresses.
+Before forced deletion, the collector requires the intended failure diagnostic
+and an unloaded job. The port test requires the runtime to identify the first
+bound listener and the reserved port that rejected the second bind. It then
+checks that the first port is free. After forced deletion, cleanup checks both
+the CLI record and the launchd job again.
 
-If macOS presents a Local Network prompt for `container-krun-runtime`, allow it.
-A denied permission presents as direct host-to-guest traffic succeeding while
-the published localhost socket resets and the runtime logs `backend - connect
-failed` with `No route to host` / errno 65. Replacing the runtime executable can
-require that permission to be granted again.
+Both collectors attempt cleanup even if the evidence directory becomes
+unwritable. Stop and delete commands keep their usual deadlines. If a
+command log cannot be opened, the collector discards that command's output
+and reports the missing evidence as a failure. It still attempts the
+remaining deletions.
 
-## Failure behavior and remaining validation
+Full acceptance marks temporary networks with a unique run label and records
+successful creates before saving command metadata or verdicts. After an
+interrupted create, cleanup inspects the network and deletes it only if the
+label matches. A name collision leaves the existing network untouched.
+Unverified ownership fails cleanup.
 
-Native interface start, TX shutdown, stop acknowledgement, and queued-callback
-cleanup waits are bounded. If vmnet fails to acknowledge a lifecycle operation,
-the bridge retains resources rather than freeing storage that a callback may
-still use. It emits `native resources retained until process exit`; the gate
-fails on that message. A caller must terminate the per-VM process after a setup
-failure. Synchronous framework calls are not converted into cancellable calls.
+The guest readiness check retries failed or timed-out exec probes for up to
+20 seconds total. Each attempt gets at most three seconds. Both collectors
+retry direct HTTP probes until the expected token arrives or the deadline passes.
 
-The one-NIC gate intentionally remains narrow. The acceptance collector described
-above is what establishes concurrent same-network VMMs, multiple attachments,
-published TCP/UDP ports, partial-startup rollback, abrupt process-death recovery,
-and the final legacy-backend removal/regression gate. Do not infer those guarantees
-from a one-container pass; require a clean acceptance archive before treating the
-native backend as the complete replacement.
+Timeouts and unconfirmed cleanup fail the run. Full acceptance includes the
+[runtime collectors](validation.md#runtime-collectors). Use `--skip-regression`
+only for focused diagnosis.
 
-To remove the privileged authorization without uninstalling other Apple software:
+Inspect `SUMMARY.json` and `results.txt` in the `validation-results/` archives.
+Use the helper logs, boot JSON, install provenance, process samples,
+`backend-observations.json` and command outputs to trace a failed check. Sampling
+can miss short-lived processes.
 
-```bash
-sudo rm -f /etc/sudoers.d/container-krun-runtime-native-vmnet
-sudo rm -rf /Library/PrivilegedHelperTools/com.github.robertderose.container-krun-runtime
-```
+## Published ports
 
-After removing it, the native runtime fails closed for networked VMs. Restore a
-previous complete runtime/helper/libkrun installation before returning to the old
-backend; this branch does not select it automatically.
+Published TCP and UDP ports require the runtime to connect to the guest's
+vmnet address. Before binding, the runtime uses the TN3179 link-local UDP
+technique to trigger macOS Local Network Privacy and logs the probe count.
+
+If direct guest access works but the published socket resets, look for a backend
+connection error with `No route to host` and errno 65. Check Local Network
+permission for `container-krun-runtime`. Replacing the executable can trigger a
+new prompt. A detected denial is recorded as `BLOCKED`. Other checks can
+continue, but the overall result is unsuccessful.
+
+## Failure behavior
+
+Native interface startup, TX shutdown, stop acknowledgements and queued
+callback cleanup have bounded waits. If vmnet fails to acknowledge an operation,
+the bridge can retain data still in use by a callback until process exit.
+The collector fails on `native resources retained until process exit`.
+Synchronous framework calls can still block.
+
+See [uninstall](../README.md#upgrade-and-uninstall) to remove the plugin and
+protected helper.

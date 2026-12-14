@@ -1,7 +1,32 @@
+import ContainerizationError
+import Darwin
 import Foundation
+import KrunVMMProtocol
 import Testing
 
 @testable import KrunRuntimeCore
+
+@Test func blockingNamedFIFOIsRejectedBeforeLeasingOutput() async throws {
+  let path = "/tmp/ckr-\(UUID().uuidString)"
+  try #require(mkfifo(path, 0o600) == 0)
+  let reader = open(path, O_RDONLY | O_NONBLOCK)
+  try #require(reader >= 0)
+  defer { close(reader) }
+  let writer = try FileHandle(forWritingTo: URL(filePath: path))
+  defer { try? writer.close() }
+  // A FIFO remains a filesystem object even after its last name is gone.
+  try #require(unlink(path) == 0)
+  let pool = KrunPortPool(entries: [.init(port: 123, path: path + ".sock")])
+  do {
+    let io = try await KrunProcessIO.prepare(hostHandles: [nil, writer], terminal: false, pool: pool)
+    await io.close()
+    Issue.record("accepted a blocking named FIFO")
+  } catch let error as ContainerizationError {
+    #expect(error.code == .unsupported)
+    #expect(fcntl(writer.fileDescriptor, F_GETFL) & O_NONBLOCK == 0)
+  }
+  #expect(try await pool.take(1).first?.port == 123)
+}
 
 @Test func outputDrainPreservesAllCompletedOutput() async {
   let tasks = (0..<2).map { _ in
@@ -155,4 +180,92 @@ private func outputDrainWatchdog(_ tasks: [Task<Void, Never>]) -> Task<Void, Nev
   await processLog.close()
 
   #expect(try String(contentsOf: logPath, encoding: .utf8) == "stdout\nstderr\n")
+}
+
+@Test func repeatedCloseReturnsOneLeaseEvenDuringTeardown() async throws {
+  let entry = KrunSocketLayout.IOEntry(port: 123, path: "/tmp/ckr-\(UUID().uuidString)")
+  let pool = KrunPortPool(entries: [entry])
+  for _ in 0..<32 {
+    let writer = try FileHandle(forWritingTo: URL(filePath: "/dev/null"))
+    let io = try await KrunProcessIO.prepare(
+      hostHandles: [nil, writer, nil], terminal: false, pool: pool
+    )
+    async let first: Void = io.close()
+    async let second: Void = io.close()
+    _ = await (first, second)
+    await #expect(throws: (any Error).self) { try await pool.take(2) }
+  }
+  #expect(try await pool.take(1).map(\.port) == [123])
+}
+
+@Test func cancellingStartInterruptsPendingAccept() async throws {
+  let entry = KrunSocketLayout.IOEntry(port: 123, path: "/tmp/ckr-\(UUID().uuidString)")
+  let pool = KrunPortPool(entries: [entry])
+  let pipe = Pipe()
+  let io = try await KrunProcessIO.prepare(
+    hostHandles: [nil, pipe.fileHandleForWriting], terminal: false, pool: pool
+  )
+  let start = Task { try await io.waitForGuestConnections() }
+  let watchdog = Task {
+    do { try await Task.sleep(for: .seconds(2)) } catch { return }
+    Issue.record("cancelled start still needs a guest connection")
+    await io.close()
+  }
+  start.cancel()
+  await #expect(throws: (any Error).self) { try await start.value }
+  watchdog.cancel()
+  await io.close()
+  #expect(try await pool.take(1).first?.port == entry.port)
+}
+
+@Test func failedStartKeepsRegisteredOutputForRetry() async throws {
+  let entry = KrunSocketLayout.IOEntry(port: 123, path: "/tmp/ckr-\(UUID().uuidString)")
+  let pool = KrunPortPool(entries: [entry])
+  let pipe = Pipe()
+  let stdio: [FileHandle?] = [nil, pipe.fileHandleForWriting]
+  let first = try await KrunProcessIO.prepare(hostHandles: stdio, terminal: false, pool: pool)
+  await first.close(keepingHostHandles: true)
+
+  let retry = try await KrunProcessIO.prepare(hostHandles: stdio, terminal: false, pool: pool)
+  let guest = FileHandle(
+    fileDescriptor: try KrunVMMControlChannel.connect(path: entry.path), closeOnDealloc: true
+  )
+  try await retry.waitForGuestConnections()
+  retry.startOutputRelays()
+  let payload = Data("second attempt".utf8)
+  try guest.write(contentsOf: payload)
+  try guest.close()
+  await retry.waitForOutput()
+  await retry.close()
+  #expect(try pipe.fileHandleForReading.readToEnd() == payload)
+  #expect(try await pool.take(1).first?.port == entry.port)
+}
+
+@Test func socketRelayKeepsTheSendersBlockingMode() async throws {
+  var sockets = [Int32](repeating: -1, count: 2)
+  try #require(socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets) == 0)
+  defer {
+    close(sockets[0])
+    close(sockets[1])
+  }
+  let fd = dup(sockets[0])
+  try #require(fd >= 0)
+  let writer = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+  let entry = KrunSocketLayout.IOEntry(port: 123, path: "/tmp/ckr-\(UUID().uuidString)")
+  let io = try await KrunProcessIO.prepare(
+    hostHandles: [nil, writer], terminal: false, pool: .init(entries: [entry])
+  )
+  let guest = FileHandle(
+    fileDescriptor: try KrunVMMControlChannel.connect(path: entry.path), closeOnDealloc: true
+  )
+  try await io.waitForGuestConnections()
+  io.startOutputRelays()
+  try guest.write(contentsOf: Data([42]))
+  try guest.close()
+  await io.waitForOutput()
+  await io.close()
+  var byte: UInt8 = 0
+  #expect(recv(sockets[1], &byte, 1, MSG_DONTWAIT) == 1)
+  #expect(byte == 42)
+  #expect(fcntl(sockets[0], F_GETFL) & O_NONBLOCK == 0)
 }

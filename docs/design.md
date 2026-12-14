@@ -1,226 +1,211 @@
-# v0.2 design
+# Runtime design
 
-## Objective
+Apple Container starts one `container-krun-runtime` plugin per sandbox. The plugin
+implements the RuntimeClient XPC routes directly. The CLI, API server, kernel,
+init filesystem and guest agent come from Apple. The plugin uses public client
+APIs so it can run outside the Containerization package.
 
-Provide a standalone Apple Container runtime handler that uses libkrun without requiring modifications to either `apple/container` or `apple/containerization`.
+## Ownership
 
-The design continues to optimize for narrow, testable increments rather than immediate feature parity. v0.1 established lifecycle and memory reclamation; v0.2 adds explicit NAT networking through Apple's `allocationOnly` network variant without changing the runtime plugin boundary.
+| Component | Responsibility |
+| --- | --- |
+| `KrunRuntimePlugin` | Registers routes and exposes the service endpoint. |
+| `KrunRuntimeService` | Admits requests, serializes process state and coordinates shutdown. |
+| `KrunNetworkResources` | Holds Apple network allocation sessions and published port forwarders. |
+| `KrunVMController` | Boots a VM and owns its launchd job, control connection, guest setup and event loop. |
+| `KrunVMMHelper` | Loads libkrun, configures devices and enters the blocking VMM loop. Holds the hypervisor entitlement. |
+| `KrunVMMProtocol` and `KrunVMMIPC` | Define the boot JSON, fixed control frames and Unix descriptor transfer. |
 
-## Extension boundary
-
-Apple Container already treats runtimes as plugins. The API server selects a runtime from `ContainerConfiguration.runtimeHandler`, starts one plugin instance per container, and communicates with it through the `ContainerRuntimeClient` XPC routes.
-
-`container-krun-runtime` implements that boundary directly. It does not implement `VirtualMachineManager` or `VirtualMachineInstance`, so it does not depend on package-scoped `VsockListener` construction APIs in Containerization.
-
-```text
-container CLI
-    |
-    v
-Container API server
-    |
-    | existing RuntimeClient/XPC contract
-    v
-container-krun-runtime        one per container
-    |
-    +-- vminitd client
-    +-- process/stdio lifecycle
-    |
-    `-- container-krun-vmm-helper
-            |
-            v
-          libkrun
-            |
-            v
-      Hypervisor.framework
-            |
-            v
-      Apple kernel + vminitd
-```
-
-## Process separation
-
-The runtime plugin owns Apple Container semantics. The VMM helper owns only libkrun configuration and VM execution.
-
-This split is deliberate:
-
-- the plugin package carries the exact libkrun build it was validated with instead of resolving a mutable Homebrew/system installation;
-- `LIBKRUN_DYLIB` is only an explicit development/test override for that packaged dependency;
-- `krun_start_enter()` blocks for the lifetime of the VM;
-- only the helper needs the Hypervisor.framework entitlement;
-- a libkrun failure does not load the VMM into the runtime XPC server itself;
-- the helper can remain a small dynamic loader with no Apple Container dependencies other than a shared Codable configuration schema.
+The helper runs as a separate Interactive launchd job in `gui/<uid>`. This keeps
+vCPU and device threads out of the runtime plugin's inherited scheduling clamp.
+The helper has its own lifetime. Closing the control connection ends the request
+loop, so the runtime must also remove the job. See [native networking](native-vmnet.md)
+for the privilege transition and helper installation.
 
 ## Boot lifecycle
 
-On `bootstrap`:
+1. Read the bundle, validate features, prepare the container log and allocate
+   compatible networks. Keep each allocation session open for the VM lifetime.
+2. Check the kernel, ext4 disks, volume and share layouts, relay paths, CPU and
+   memory limits. Add 128 MiB of VM overhead to the container memory limit.
+3. Write `krun-vmm.json` and create `krun-vmm.log` in the bundle. Launchd
+   sends helper output to this log. The boot console has its own log.
+4. Listen on `/tmp/ckr-<prefix>-<suffix>/vmm` in a private directory. Write
+   `krun-vmm.plist`, start the job and accept the runtime user's control connection.
+   This handshake has its own 30-second deadline. A delayed PID stays pending
+   until launchd publishes it, the job exits or the deadline expires.
+5. Dial vminitd through the separate `vminit` socket on guest port `1024`.
+   Readiness requires a successful statistics RPC. Within a 30-second window
+   the first probe gets 50 ms at boot or 100 ms for a process connection.
+   After a failed RPC, probes get 100 ms. A failed Unix connection backs off
+   for 100 ms. A stale connected channel can be retried sooner.
+6. Run standard guest setup and apply sysctls, including `vm.overcommit_memory=1`
+   and `vm.max_map_count=262144`. Mount the root disk, volumes and virtio-fs
+   shares, then start Unix relays. Configure guest addresses, routes, DNS and hosts.
+7. Start host port forwarders, create the stdio and copy pools, and register
+   init. Bootstrap returns in the booted state. The separate start request
+   activates process I/O after the CLI finishes displaying boot progress.
 
-1. Materialize the normal Apple runtime bundle from `runtime-configuration.json` if needed.
-2. Reject unsupported configuration before starting a VM.
-3. Resolve Apple's built-in `default` network to a compatible allocation-only resource, creating the managed `krun` network through the Apple network API when the built-in resource is incompatible; validate explicit networks before allocating them.
-4. Create a short private directory under `/tmp` for Unix sockets.
-5. Predeclare the vminitd/stdin/stdout/copy mappings, network devices, resolved Apple volume disks, and host virtio-fs shares in the helper configuration.
-6. Start `container-krun-vmm-helper`.
-7. Connect to guest port 1024 through libkrun's Unix proxy.
-8. Require a successful read-only vminitd RPC before considering the guest ready.
-9. Run `Vminitd.standardSetup()` and the stock runtime sysctls.
-10. Mount `/dev/vdb` at `/run/container/<id>/rootfs`.
-11. Mount any volume disks beginning at `/dev/vdc` under `/run/container/<id>/volumes/<n>`.
-12. Configure `eth0`, routes, DNS, and `/etc/hosts` from the Apple network allocation.
-13. Record the init-process configuration and XPC-provided stdio handles without creating the guest process.
-14. Transition the runtime to `booted` and return from `bootstrap`.
+Each successful acquisition has an owner. A pre-launch failure removes the
+private listener and its directory. Guest setup unwinds only completed steps.
+A bind failure closes any earlier forwarders before unwinding the guest and
+releasing network sessions.
 
-The helper attaches the initfs as `/dev/vda`, rootfs as `/dev/vdb`, and unique Apple volumes from `/dev/vdc` onward. The kernel command line retains Apple's vminitd contract:
+## Mounts and guest file access
 
-```text
-console=hvc0 ... init=/sbin/vminitd ro rootfstype=ext4 root=/dev/vda
-```
+The init filesystem is `/dev/vda`. The container root is `/dev/vdb`, mounted
+at `/run/container/<id>/rootfs`. Apple owns named and anonymous volume images.
+Up to 24 unique ext4 volumes occupy `/dev/vdc` through `/dev/vdz`, staged at
+`/run/container/<id>/volumes/<n>`. A repeated volume name must identify the
+same image and I/O policy. Its device is read-only only when all its mounts are
+read-only. Direct block mounts and non-ext4 volumes are unsupported.
 
-The helper disables libkrun's implicit vsock because its macOS default enables TSI when no virtio-net device exists. It then creates a plain virtio-vsock with TSI flags zero. It also disables the implicit console so the explicit boot-log console is `hvc0`.
+Each host directory gets its own virtio-fs device and staging mount under
+`/run/container/<id>/virtiofs/<n>`. Read-only shares restrict both the export
+and the OCI bind. Use trusted guest kernels with shared host directories.
+
+Boot prepares a `KrunContainerPath` layout even when there are no socket relays.
+It normalizes absolute paths lexically and rejects duplicate user destinations.
+Parents mount before children regardless of declaration order. Once relay paths
+are known, boot adds the generated SSH bind if needed. The VM keeps this layout
+for OCI specs and copy operations. Only init gets the optional `/.cz-init` bind.
+Copy sees the mounts used by init.
+For `/work` on a share and `/work/cache` on a volume, `/work/cache/key` resolves
+to `/key` under the volume staging directory. `/work/cache-other` stays on the share.
+
+Copy and published sockets run through vminitd outside the process mount
+namespace. They select the last covering mount using whole path components.
+A tmpfs or other guest-only filesystem has no staging root, so access fails
+instead of reaching hidden files. A more specific staged bind remains accessible.
+Copy-in appends the source basename for an existing directory and resolves the
+final path again. A tmpfs mount point is itself a directory, so copying a host
+directory named `cache` into a tmpfs at `/work` can reach a volume at `/work/cache`.
+Copy rejects generated file binds such as `/.cz-init` and the forwarded SSH
+socket. It cannot use these files as staging directories. The selected mount
+determines write permission. Outside mounts, copy-in honors the root's read-only flag.
 
 ## Networking
 
-Apple Container's network service remains the source of truth for network resources, attachment allocation, and lifetime. When the container configuration names the built-in `default` network, the runtime first inspects that resource. A compatible NAT `container-network-vmnet` network with `variant=allocationOnly` is used directly. On macOS 26, where Apple's built-in default uses the incompatible `reserved` variant, the runtime resolves the request to a managed network named `krun`; if `krun` does not exist, it creates it through `ContainerAPIClient.NetworkClient`. Subnet selection starts at `192.168.200.0/24` and advances through non-overlapping `/24` networks as needed.
+Apple's network service allocates addresses, MACs and attachment lifetimes.
+`KrunNetworkPolicy` accepts NAT on `container-network-vmnet` with
+`variant=allocationOnly`. An incompatible built-in `default` request resolves
+to the managed `krun` network. The runtime reuses a compatible one or chooses
+the first nonoverlapping /24 from `192.168.200.0/24` through `192.168.254.0/24`.
+After each creation conflict, including the third and final attempt, it checks
+for a compatible `krun` network created by another caller. The fallback also
+applies to `--network default`. Other explicit names must be compatible.
 
-Explicit network names are not rewritten. Before allocation, the runtime inspects the requested resource and requires `container-network-vmnet`, NAT mode, and `variant=allocationOnly`; incompatible resources fail with an actionable error. The runtime then opens a persistent `ContainerNetworkClient` session and requests the configured hostname/MAC, yielding the normal Apple `Attachment` data.
+The helper creates one native vmnet interface per allocation, up to 16. Guest
+interfaces follow request order. `eth0` supplies the default route, fallback
+DNS, primary identity and target for published ports. Additional interfaces have
+connected routes. TCP and UDP ranges use Apple's SocketForwarder on the VM's
+event loop. IPv6 publication requires an IPv6 address on the primary attachment.
+See [network setup and troubleshooting](native-vmnet.md) for Local Network Privacy.
 
-For `allocationOnly`, the runtime passes the Apple-allocated subnet/MAC to
-`krun_add_net_vmnet_shared`. The protected VMM helper creates the network and
-interface through native libkrun, then permanently drops to the caller's UID/GID
-before opening guest resources. Guest DHCP remains disabled. The virtio device
-advertises guest TX checksum and TCPv4 segmentation, which libkrun completes in
-software before the existing raw-Ethernet vmnet path; vmnet framework offloads
-remain disabled. There is no external helper or named packet socket. Apple still
-owns allocation and the
-persistent attachment session. See [native vmnet](native-vmnet.md) for installation,
-security boundaries, timeout behavior, and the currently limited acceptance scope.
+## Processes and streams
 
-After vminitd is ready, the controller applies the Apple attachment to `eth0`: address, MTU, any required link route, default route, DNS, and the container hostname entry. Network statistics come from vminitd's existing cgroup/network stats surface.
+`KrunSpecBuilder` translates the command, environment, working directory, user,
+groups, limits, capabilities, namespaces, masks and read-only paths into OCI
+fields. CPU and memory limits apply to the container cgroup. With `--init`,
+the guest's `/sbin/vminitd` is bound read-only at `/.cz-init` and wraps the
+initial command. Exec processes run directly.
 
-`--network none` continues to work without a packet backend, but cannot publish ports because there is no guest IP to target. Multiple compatible `allocationOnly` attachments are supported in request order. The macOS 26 `reserved` variant remains incompatible: `vmnet_interface_start_with_network` requires the consumer of a serialized network to have the same executable identity as the process that created it, and Apple's stock runtime crosses that boundary through Virtualization.framework rather than raw vmnet I/O. The managed `krun` network avoids that boundary without changing Apple Container's network allocation protocol.
+Init and exec share the registered, starting, running and completed phases.
+Concurrent starts join one launch. Each process gets a dedicated vminitd
+connection for creation, signals, resize and wait. Long waits therefore leave
+the VM connection available for statistics, copy, stop and teardown.
 
-## Published TCP/UDP ports
+libkrun fixes Unix-to-vsock mappings before boot. The runtime leases these
+mappings on demand and opens listeners before issuing guest RPCs.
 
-Published ports reuse Apple Container's public `SocketForwarder` product rather than introducing a libkrun-specific forwarding protocol. After Apple allocation and guest network setup, the runtime binds each requested host address/port with `TCPForwarder` or `UDPForwarder` and forwards it to the Apple-assigned guest address on the first attachment. Port ranges use the existing `PublishPort.count` semantics.
+| Guest port | Use |
+| --- | --- |
+| `1024` | Host-to-guest vminitd RPCs |
+| `0x10000000` through `0x1000005f` | 96 stdio streams, enough for 32 processes using all three streams |
+| `0x10000060` through `0x10000067` | Eight independent copy channels |
+| From `0x10000068` | One mapping per published Unix socket or active SSH agent relay |
 
-The forwarders share the controller's NIO event-loop group and are closed before the VMM, vmnet backend, and Apple network session are torn down. If a later bind fails after earlier ports were opened, the runtime closes those already-created forwarders before returning the error. IPv6 publication requires the Apple attachment to contain an IPv6 address.
+Process start waits for guest stream connections. The registration owns the
+host handles until launch succeeds. A failed attempt releases its listeners,
+guest connections and leases so a retry can use the same host handles.
+Stdin forwarding begins after guest start so the pipe has a reader. Terminal
+output is merged. Attached init output also goes to the serialized bundle log
+used by `container logs`. Detached init still receives output mappings for that log.
 
-Before binding published ports, the runtime proactively triggers macOS Local Network Privacy using the same TN3179
-technique as Apple's stock runtime: it connects UDP sockets to randomized IPv6 link-local peers without sending traffic.
-Apple's `LocalNetworkPrivacy` type is package-scoped and cannot be imported by an external runtime, so this project carries
-the small equivalent trigger locally and logs the number of attempted probes. This avoids a failure mode where direct
-host-to-guest traffic works but `SocketForwarder` backend connections are denied with `EHOSTUNREACH` until the runtime
-receives Local Network permission.
+Copy uses the VM connection for control and rotates released data mappings to
+give old libkrun proxies time to expire. Copy-out first obtains file metadata
+so the host can drain data immediately, avoiding a stalled shared vsock muxer.
+Regular files use the advertised length. Directories use a tar and gzip stream.
+The runtime checks streamed metadata before reporting success. Copy-in closes
+the write half to signal EOF and keeps the connection until the RPC completes.
 
-## Process lifecycle
-
-The runtime constructs OCI specs directly because `LinuxProcessConfiguration.toOCI()` is package-scoped in Containerization 0.47.0.
-
-The generated spec preserves the stock runtime's important baseline:
-
-- configured process arguments, environment, working directory, user and rlimits;
-- OCI default capabilities plus `capAdd`/`capDrop` processing;
-- cgroup, IPC, mount, PID and UTS namespaces;
-- memory and CPU cgroup limits;
-- default masked and read-only paths;
-- proc, devtmpfs, devpts, sysfs, mqueue, `/dev/shm`, and cgroup2 mounts;
-- configured tmpfs mounts;
-- rootfs read-only state;
-- `vm.overcommit_memory=1` and `vm.max_map_count=262144`.
-
-`bootstrap` records the init-process request but deliberately does not create it. `createProcess` does the same for an exec request. `start` is the common process boundary for both: it leases stdio ports, opens a dedicated vminitd connection, creates the guest OCI process, waits for its stdio connections, starts it, and starts an asynchronous vminitd wait. This mirrors Apple Containerization's `LinuxContainer.start()` boundary and ensures the CLI can finish its bootstrap progress display before process stdio becomes active. Each started init/exec process owns an independent vminitd connection, matching Apple Containerization's `LinuxProcess` lifecycle and isolating long-running init waits from short-lived exec waits. `wait`, `kill`, and `resize` use that process-owned connection; the controller connection is reserved for VM-level setup, statistics, mount, and teardown operations.
-
-## Stdio
-
-Containerization's `LinuxProcess` normally asks `VirtualMachineInstance.listen()` for dynamic vsock ports. A standalone runtime cannot construct Containerization's `VsockListener`, and libkrun 1.19.4 configures Unix-vsock mappings before VM start.
-
-The runtime avoids both constraints with a fixed pool:
-
-```text
-1024                    host -> guest    vminitd gRPC
-0x10000000..+95         guest -> host    process stdio
-```
-
-For each requested stdin/stdout/stderr stream, the runtime:
-
-1. leases a predeclared port;
-2. listens on that mapping's Unix path;
-3. tells vminitd to use the guest port for the stream;
-4. accepts libkrun's Unix connection;
-5. relays data between that connection and the XPC-provided host file handle.
-
-Stdin relay starts only after the guest process starts, matching the stock runtime's ordering and avoiding filling the pipe before the workload consumes it.
+Published sockets relay from a host listener to the translated guest path.
+SSH forwarding reverses direction, binds a staged socket at
+`/var/host-services/ssh-auth.sock` and supplies `SSH_AUTH_SOCK` unless already
+set. The runtime removes only published paths it owns. A dynamic `dial(port)`
+uses the helper control connection to request a new guest connection. The helper
+returns the connected descriptor to the caller without leasing a stdio port.
 
 ## Stop and cleanup
 
-Teardown follows the ordering established by the feasibility experiment:
+Stop validates its options and signal before claiming the operation. Concurrent
+stops join the same task. A running init receives the requested signal, its
+configured default, or SIGTERM. Each signal delivery has a five-second deadline.
+The requested grace period starts after delivery. If it expires, the runtime
+sends SIGKILL and allows up to five seconds for exit confirmation.
 
-1. signal the init process;
-2. wait for the configured grace period;
-3. use SIGKILL if necessary;
-4. drain/cancel stdio relays;
-5. stop vminitd Unix-socket relays;
-6. unmount any block-backed volume staging mounts;
-7. unmount the rootfs;
-8. sync the guest;
-9. delete the vminitd container process;
-10. close all published-port forwarders;
-11. close the vminitd channel;
-12. terminate the VMM helper and remove owned published Unix-socket paths;
-13. stop the vmnet packet backend and close the Apple network session;
-14. remove the private Unix-socket directory.
+The controller and init monitor have independent connections. Exit confirmation
+on either connection cancels the redundant RPC on the other. The process waiter
+owns output drain and publishes the result once. A monitor error during stop
+waits for the controller's decision before releasing streams or reporting failure.
 
-The VM ownership is cleared before asynchronous cleanup begins so a concurrent API-server `wait` and user `stop` cannot perform teardown twice.
+If a stop RPC fails, the runtime probes the other connection first, allowing
+one second per probe. A timeout leaves exit unconfirmed. The runtime keeps
+init under observation and selects that connection for the next stop. If the
+original monitor fails, the same waiter resumes observation on the selected
+connection. Further timeouts leave that wait pending. A retry on the monitor
+uses the outstanding wait and local timers. Output drain cannot trigger SIGKILL.
 
-## Memory reclamation
+If a probe confirms exit or both connections fail, teardown proceeds. The stop
+caller receives the original RPC error. A confirmed exit status remains available
+to current and late process waiters.
 
-There is no runtime-side balloon controller. That is intentional.
+Each successful process wait allows up to three seconds for output to drain.
+Stdout and stderr share a writer that limits pending data in anonymous pipes
+to `PIPE_BUF` bytes. Socket sends use per-call nonblocking mode. Named FIFOs
+do not expose queued bytes through `st_size` on macOS. A client supplying one
+for output must open it in nonblocking mode. The runtime rejects blocking
+named FIFOs before leasing ports and preserves the flags on client descriptors.
+The process closes its connections and returns leases once, even after a failed wait.
 
-The Apple kernel already supports page reporting, and libkrun advertises `VIRTIO_BALLOON_F_REPORTING`. Once negotiated, Linux reports unused pages and libkrun marks the corresponding host mappings with `MADV_FREE` on macOS. Host reclamation therefore follows guest memory availability without an application-level feedback loop or a second state machine.
+Only the result is retained for late waiters. Natural init exit
+starts the same cleanup as explicit stop. The process-owned wait can finish
+while public init waiters stay blocked until cleanup completes. An early reply
+could allow the API server to deregister the plugin during teardown.
 
-## Current deferred surface
+Stop cancels pending starts, including outstanding stdio accepts, and waits
+for their resources to be released. Cleanup cancels remaining exec waits.
+Guest teardown then starts its own five-second budget, also used during partial
+boot. It stops relays, unmounts shares, volumes and root in reverse acquisition
+order, syncs the guest and deletes init when appropriate. At the deadline the
+runtime cancels the current RPC and skips remaining guest calls.
 
-Rosetta, the `reserved` vmnet variant, and nested virtualization remain explicit unsupported boundaries. `copyIn` / `copyOut` and Apple block-backed volumes are provided by v0.3. v0.4 enables `--init`, published Unix sockets, and SSH agent forwarding. v0.5 adds live rootfs snapshot/export and multiple allocation-only network attachments. The current runtime also provides persistent logs, filesystem trim, and host directory mounts through libkrun virtio-fs.
+Host cleanup closes published ports and the helper control channel, requests
+launchd job removal and checks for process exit. A failed bootout or a helper
+still running after the grace period is logged. Cleanup continues by closing the
+agent, removing owned relay paths, shutting down the event loop, removing the
+socket directory and releasing network sessions. The [native acceptance
+collector](native-vmnet.md#run-the-native-gate) independently verifies job removal.
 
-Rosetta is intentionally not part of the active parity roadmap. Its integration is specific to Apple's Virtualization.framework-backed runtime, and users requiring x86_64 emulation should use Apple's official runtime.
+## Storage and memory maintenance
 
-## Next milestones
+A live snapshot freezes `/` with the container ID, copies the host disk image
+and attempts to thaw `/` even after a copy error. A booted VM without a running
+workload needs no freeze. Clean trims the writable root and writable block-backed
+mounts through vminitd, attempting every target before reporting failures.
 
-### v0.2 follow-ups
+The Apple kernel and libkrun negotiate `VIRTIO_BALLOON_F_REPORTING`. Linux reports
+unused pages and libkrun marks their host backing with `MADV_FREE`. Reclamation
+depends on host pressure. The runtime needs no separate balloon controller.
 
-Validate outbound connectivity, DNS, network statistics, repeated cleanup, and published TCP/UDP forwarding on the allocation-only path. Supporting Apple's `reserved` variant would require a network-plugin-side integration or an upstream capability rather than another runtime-side vmnet bridge.
-
-### v0.3: host integration
-
-Build host integration in independent slices rather than introducing a second general transport layer.
-
-The first slice is `copyIn` / `copyOut`. Stable libkrun cannot add vsock mappings after VM start, so the runtime predeclares a small guest-to-host copy pool next to the existing stdio pool. Each copy operation leases one mapping, creates its host Unix listener before issuing the vminitd copy RPC, streams the payload, then returns the mapping. Regular-file copy-out is framed by vminitd's advertised byte count instead of transport EOF; directories use Containerization's existing tar+gzip archive stream. Copy RPCs reuse the controller's VM-level vminitd connection because repeatedly dialing libkrun's fixed host-to-guest control mapping leaves accepted proxy connections pending. Copy-out preflights the source with vminitd `stat` so the host can start draining the data mapping as soon as the guest connects; the streamed copy metadata is still validated before the operation succeeds. This avoids blocking libkrun's single guest-to-host vsock muxer behind copy data while the same muxer still needs to deliver copy metadata on the control stream. Copy-in signals payload EOF with a write-half shutdown and keeps the stream open until vminitd completes the RPC, avoiding an abrupt host-side HANG_UP while the guest still owns the connection. Process lifecycles continue to use independent agent connections, and copy does not reduce the 32-process stdio capacity.
-
-The volume slice preserves the distinction already present in Apple Container: named and anonymous volumes are block-backed filesystems. Apple resolves and owns the volume image; the runtime attaches each unique ext4 volume as a raw libkrun virtio-blk disk, mounts it at `/run/container/<id>/volumes/<n>`, and supplies OCI bind mounts from that staging path to the requested destinations. Repeated destinations for one Apple volume reuse one attached disk. Read-only destinations remain per-mount; the underlying disk is read-only only when every use is read-only. Apple remains authoritative for volume creation, in-use tracking, persistence, and deletion.
-
-Host directory mounts use libkrun's independent virtio-fs devices. Apple remains authoritative for parsing and validating `--volume`/`--mount`; the runtime canonicalizes each source directory, assigns a stable per-VM tag, mounts the device at `/run/container/<id>/virtiofs/<n>`, and supplies an OCI bind mount from that staging path to the requested destination. Read-only intent is applied at both the virtio-fs device and bind-mount layers. Copy and published-socket path translation reuse the same staging-path resolver used for block-backed volumes, so paths shadowed by a host share remain visible to vminitd outside the container mount namespace.
-
-The stock Apple Container guest kernel and vminitd are part of the trust boundary for host shares. libkrun's macOS passthrough backend addresses host objects through the host filesystem and does not claim to confine a malicious guest kernel to the configured directory. The runtime therefore does not advertise virtio-fs as a hard host-security boundary for arbitrary custom guest kernels; callers that require that threat model must add host-side filesystem isolation or avoid host shares.
-
-Published Unix sockets use one fixed host-listening libkrun mapping per configured socket plus vminitd's existing `.outOf` relay. SSH forwarding uses the same mechanism in reverse: vminitd creates a short guest staging socket, libkrun maps guest vsock connections to the host `SSH_AUTH_SOCK`, and the staging socket is bind-mounted at `/var/host-services/ssh-auth.sock` in the container. Apple remains authoritative for both configuration surfaces; the runtime adds no relay registry or persistent state. Runtime `dial(port)` uses the generic `krun_vsock_connect` primitive added to the managed libkrun fork. The runtime sends one request to the already-running VMM helper over its inherited control socket, and the helper returns the connected host descriptor with `SCM_RIGHTS`; the guest sees an ordinary host-to-guest AF_VSOCK connection and no Apple-specific guest protocol is introduced.
-
-### v0.4: process and socket parity
-
-v0.4 adds `--init`, published Unix sockets, and SSH agent forwarding in independent slices.
-
-The `--init` slice mirrors Apple Containerization's existing behavior without introducing another init implementation: the guest `/sbin/vminitd` binary is bind-mounted read-only at `/.cz-init`, and only the container's initial OCI process is rewritten to `/.cz-init -- <workload>`. `container exec` processes remain direct exec processes.
-
-The Unix-socket slice predeclares relay mappings before VM start because stable libkrun cannot add them dynamically. Published sockets are resolved through the same container-to-guest path mapping used by copy operations, including volume-backed paths. SSH forwarding preserves Apple's guest path and environment behavior while staging the guest listener at a short VM-global path to stay within Unix socket path limits. Published host paths are owned by the runtime and removed after helper termination and bootstrap rollback.
-
-Rosetta is deliberately excluded from the active roadmap. If x86_64 emulation is required, use Apple's official runtime.
-
-### v0.5: storage lifecycle, multiple networks, and measurement
-
-Live export follows Apple's Container 1.5.0 runtime contract. Containerization 0.47 translates the container-relative `/` freeze request to the mounted guest rootfs path before calling vminitd; this runtime talks to vminitd directly, so it freezes that same mounted rootfs path explicitly, copies the root ext4 image on the host, and thaws on both success and copy failure. `FIFREEZE` synchronizes the target filesystem before returning, so no additional guest protocol or global `sync` is required. Booted-but-not-started containers can be copied without a freeze. Attached volumes remain separate and are not folded into the exported root filesystem image.
-
-Container 1.5.0 filesystem cleaning is implemented through the runtime `clean` route. The runtime asks vminitd to trim `/` when the rootfs is writable and each writable block-backed mount at its container destination. Read-only filesystems are skipped, and any trim failure is returned to the caller rather than reporting a false success.
-
-The init process always has stdout/stderr connected to a serialized bundle log sink, including detached containers. Attached output is teed to both the caller and the persistent log; exec-process output remains live-only. Apple Container continues to own the `container logs` surface and combines this `stdio.log` with the existing VM boot log.
-
-Multiple `allocationOnly` network attachments reuse the existing array-based allocation and helper path. Each Apple allocation gets one `vmnet-helper` backend and one libkrun NIC, appearing in guest order as `eth0`, `eth1`, and so on. Only `eth0` installs the default route and supplies fallback DNS/hostname identity; published ports continue to use the first attachment. Cleanup closes every backend and Apple network session.
-
-The v0.5 benchmark harness is observational rather than a CI performance gate. Repeated comparisons use paired AB/BA runtime ordering to limit host drift. Startup timing stops when a detached workload is running, while volume I/O is measured through an already-running volume-backed container so neither metric is dominated by unrelated teardown or VM creation. The harness retains raw samples, summary statistics, live runtime lifecycle events, per-startup krun VMM logs, idle process footprint, and the established guest-memory release workload under both `container-runtime-linux` and `container-krun-runtime`.
+See [validation](validation.md) for lifecycle, storage and network checks.

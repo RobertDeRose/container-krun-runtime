@@ -2,9 +2,7 @@ from __future__ import annotations
 
 import copy
 import json
-import os
 from pathlib import Path
-import signal
 import sys
 import tempfile
 import time
@@ -161,6 +159,37 @@ Load command 2
 
 
 class BoundedCommandTests(unittest.TestCase):
+    def test_ordinary_command_requires_writable_evidence_before_launch(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(validation.subprocess, 'Popen') as spawn:
+            with self.assertRaises(OSError):
+                validation.run_command(['container', 'run'], Path(directory) / 'missing' / 'run.txt', 1)
+            spawn.assert_not_called()
+
+    def test_cleanup_runs_once_even_if_output_or_metadata_cannot_be_saved(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            marker = root / 'attempts'
+            argv = [sys.executable, '-c', 'import sys\nwith open(sys.argv[1], "a") as f: f.write("x")', str(marker)]
+            (root / 'delete.command.json').mkdir()
+            for count, path in enumerate((root / 'missing/delete.txt', root / 'delete.txt'), start=1):
+                with self.assertRaises(OSError):
+                    validation.run_command(argv, path, 2, cleanup=True)
+                self.assertEqual(marker.read_text(), 'x' * count)
+
+    def test_single_nic_cleanup_runs_after_bundle_and_report_failures(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            run = validation.Run(root / 'missing', 1)
+            (root / 'boot.log').touch()
+            with patch.object(validation.subprocess, 'Popen') as spawn, patch('builtins.print'):
+                spawn.return_value.wait.return_value = 0
+                with self.assertRaises(OSError):
+                    validation._cleanup_container(run, root, 'test')
+            self.assertEqual([call.args[0] for call in spawn.call_args_list], [
+                ['container', 'stop', '--time', '5', 'test'],
+                ['container', 'delete', 'test'],
+            ])
+
     def test_preserves_nonzero_status(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             result = validation.run_command([sys.executable, '-c', 'print("details"); raise SystemExit(23)'],
@@ -177,6 +206,29 @@ class BoundedCommandTests(unittest.TestCase):
             self.assertEqual(result.code, 124)
             self.assertTrue(result.timed_out)
             self.assertLess(time.monotonic() - start, 4)
+
+    def test_http_probe_retries_until_body_matches(self):
+        with (patch.object(validation.urllib.request, 'build_opener') as build,
+              patch.object(time, 'sleep')):
+            opener = build.return_value
+            opener.open.return_value.__enter__.return_value.read.side_effect = [b'stale', b'current']
+            self.assertEqual(validation.http_get('127.0.0.1', 8080, 'current'), 'current')
+            self.assertEqual(opener.open.call_count, 2)
+            self.assertEqual(build.call_args.args[0].proxies, {})
+
+    def test_final_verdict_survives_later_successful_cleanup(self):
+        for passed in (False, True):
+            with (self.subTest(passed=passed), tempfile.TemporaryDirectory() as directory, patch('builtins.print')):
+                evidence = Path(directory) / 'evidence'
+                evidence.mkdir()
+                run = validation.Run(evidence, 1)
+                run.record('probe', passed)
+                run.record('cleanup', True)
+                self.assertEqual(run.finish('single NIC', container_id='guest'), int(not passed))
+                summary = json.loads((evidence / 'SUMMARY.json').read_text())
+                self.assertEqual(summary['success'], passed)
+                self.assertEqual(summary['container_id'], 'guest')
+                self.assertEqual(summary['results'], (evidence / 'results.txt').read_text().splitlines())
 
     def test_local_host_server_serves_only_token(self) -> None:
         import urllib.error

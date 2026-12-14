@@ -74,44 +74,15 @@ ARCHIVE="$RESULT_ROOT/container-krun-runtime-gate8-${STAMP}-$$.tar.gz"
 INITIAL_SOCKETS="$RESULT_DIR/initial-sockets.txt"
 mkdir -p "$RESULT_DIR"
 
-FAILURES=0
-PASSES=0
+# shellcheck source=scripts/validation_common.sh
+source "$(dirname "${BASH_SOURCE[0]}")/validation_common.sh"
 SKIPS=0
 declare -a CONFIG_IDS=()
 declare -a CLEANUP_IDS=()
 
-log() {
-  printf '%s\n' "$*" | tee -a "$RESULT_DIR/progress.txt"
-}
-
-pass() {
-  PASSES=$((PASSES + 1))
-  printf 'PASS: %s\n' "$*" | tee -a "$RESULT_DIR/results.txt"
-}
-
-fail() {
-  FAILURES=$((FAILURES + 1))
-  printf 'FAIL: %s\n' "$*" | tee -a "$RESULT_DIR/results.txt" >&2
-}
-
 skip() {
   SKIPS=$((SKIPS + 1))
   printf 'SKIP: %s\n' "$*" | tee -a "$RESULT_DIR/results.txt"
-}
-
-run_capture() {
-  local name="$1"
-  local status
-  shift
-  {
-    printf '$'
-    printf ' %q' "$@"
-    printf '\n'
-    "$@"
-    status=$?
-    printf '\nexit_status=%d\n' "$status"
-  } >"$RESULT_DIR/$name.txt" 2>&1
-  return "$status"
 }
 
 # Execute a command with a hard wall-clock limit without depending on GNU timeout.
@@ -160,16 +131,6 @@ with open(output_path, "w", encoding="utf-8", errors="replace") as output:
 
 raise SystemExit(status if 0 <= status <= 255 else 125)
 PY
-}
-
-expect_success() {
-  local name="$1"
-  shift
-  if run_capture "$name" "$@"; then
-    pass "$name"
-  else
-    fail "$name"
-  fi
 }
 
 expect_unsupported() {
@@ -238,19 +199,6 @@ list_network_sockets() {
   done | sort
 }
 
-wait_for_runtime_cleanup() {
-  local id="$1"
-  local timeout_seconds="${2:-10}"
-  local deadline=$((SECONDS + timeout_seconds))
-  while ((SECONDS < deadline)); do
-    if ! /bin/ps -axo command= | grep -F -- "$id" | grep -Eq 'container-krun-runtime|container-krun-vmm-helper|vmnet-helper'; then
-      return 0
-    fi
-    sleep 0.25
-  done
-  return 1
-}
-
 container_exists() {
   container inspect "$1" >/dev/null 2>&1
 }
@@ -307,7 +255,7 @@ check_config_rejections_did_not_start_vms() {
   fi
 
   for id in "${CONFIG_IDS[@]}"; do
-    id_logs="$RESULT_DIR/pre-vm-${id#${PREFIX}-}.txt"
+    id_logs="$RESULT_DIR/pre-vm-${id#"$PREFIX"-}.txt"
     grep -F -- "$id" "$logs" >"$id_logs" 2>/dev/null || true
 
     if grep -Eq '\[event=(network allocation start|vmnet-helper launch|libkrun helper launch|guest setup start)' "$id_logs"; then

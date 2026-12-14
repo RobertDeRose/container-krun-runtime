@@ -1,7 +1,11 @@
 import ContainerResource
 import ContainerizationError
 
+/// Checks configuration constraints that can be decided before VM startup.
 public enum KrunFeatureGate {
+  /// Rejects unsupported guest features and incompatible mount or port requests.
+  ///
+  /// - Throws: An unsupported-feature error identifying the first violation.
   public static func validate(_ config: ContainerConfiguration) throws {
     if !config.publishedPorts.isEmpty && config.networks.isEmpty {
       throw unsupported("published TCP/UDP ports without a network attachment")
@@ -32,6 +36,7 @@ public enum KrunFeatureGate {
     }
   }
 
+  /// Formats a feature rejection for the runtime client.
   public static func unsupported(_ feature: String) -> ContainerizationError {
     ContainerizationError(
       .unsupported,

@@ -10,7 +10,7 @@ usage() {
   cat <<'USAGE'
 Usage: scripts/validate_init.sh [options]
 
-Validate the v0.4 --init implementation through the real Apple Container
+Validate the --init implementation through the real Apple Container
 control plane.
 
 Options:
@@ -64,85 +64,9 @@ RESULT_DIR="$RESULT_ROOT/init-${STAMP}-$$"
 ARCHIVE="$RESULT_ROOT/container-krun-runtime-init-${STAMP}-$$.tar.gz"
 mkdir -p "$RESULT_DIR"
 
-FAILURES=0
+# shellcheck source=scripts/validation_common.sh
+source "$(dirname "${BASH_SOURCE[0]}")/validation_common.sh"
 declare -a CONTAINERS=()
-
-log() {
-  printf '%s\n' "$*" | tee -a "$RESULT_DIR/progress.txt"
-}
-
-pass() {
-  printf 'PASS: %s\n' "$*" | tee -a "$RESULT_DIR/results.txt"
-}
-
-fail() {
-  printf 'FAIL: %s\n' "$*" | tee -a "$RESULT_DIR/results.txt" >&2
-  FAILURES=$((FAILURES + 1))
-}
-
-run_capture() {
-  local name="$1"
-  local status
-  shift
-  {
-    printf '$'
-    printf ' %q' "$@"
-    printf '\n'
-    "$@"
-    status=$?
-    printf '\nexit_status=%d\n' "$status"
-  } >"$RESULT_DIR/$name.txt" 2>&1
-  return "$status"
-}
-
-expect_success() {
-  local name="$1"
-  shift
-  if run_capture "$name" "$@"; then
-    pass "$name"
-  else
-    fail "$name"
-  fi
-}
-
-expect_status() {
-  local expected="$1"
-  local name="$2"
-  local status
-  shift 2
-  run_capture "$name" "$@"
-  status=$?
-  if ((status == expected)); then
-    pass "$name exited $expected"
-  else
-    fail "$name exited $status, expected $expected"
-  fi
-}
-
-container_state() {
-  container inspect "$1" 2>/dev/null | python3 -c '
-import json, sys
-try:
-    items = json.load(sys.stdin)
-    print(items[0]["status"]["state"])
-except Exception:
-    raise SystemExit(1)
-' 2>/dev/null
-}
-
-wait_for_state() {
-  local id="$1"
-  local expected="$2"
-  local timeout_seconds="${3:-20}"
-  local deadline=$((SECONDS + timeout_seconds))
-  while ((SECONDS < deadline)); do
-    if [[ "$(container_state "$id" || true)" == "$expected" ]]; then
-      return 0
-    fi
-    sleep 0.1
-  done
-  return 1
-}
 
 wait_for_text() {
   local file="$1"
@@ -156,27 +80,6 @@ wait_for_text() {
     sleep 0.1
   done
   return 1
-}
-
-wait_for_runtime_cleanup() {
-  local id="$1"
-  local timeout_seconds="${2:-15}"
-  local deadline=$((SECONDS + timeout_seconds))
-  while ((SECONDS < deadline)); do
-    if ! /bin/ps -axo command= | grep -F -- "$id" | grep -Eq 'container-krun-runtime|container-krun-vmm-helper'; then
-      return 0
-    fi
-    sleep 0.25
-  done
-  return 1
-}
-
-list_krun_runtime_dirs() {
-  local directory
-  for directory in /tmp/ckr-*; do
-    [[ -d "$directory" ]] || continue
-    printf '%s\n' "$directory"
-  done | sort
 }
 
 cleanup_container() {
@@ -269,7 +172,7 @@ if status != 0 or "init-tty-ok" not in text:
 PY
 }
 
-log "v0.4 --init validation"
+log "--init validation"
 log "runtime=$RUNTIME image=$IMAGE"
 
 list_krun_runtime_dirs >"$RESULT_DIR/initial-runtime-dirs.txt"

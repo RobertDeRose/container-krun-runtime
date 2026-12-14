@@ -4,21 +4,23 @@ set -euo pipefail
 
 [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]] || { echo "native vmnet requires an Apple Silicon macOS shell" >&2; exit 1; }
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+# shellcheck source=scripts/libkrun_config.sh
+source "$root/scripts/libkrun_config.sh"
+version="$(libkrun_setting VERSION)"
+features="$(libkrun_setting FEATURES)"
+read -r -a make_features <<<"$features"
+upstream="$(libkrun_setting UPSTREAM_BASE)"
 source_dir="$root/.build-deps/libkrun"
 [[ -f "$source_dir/include/libkrun.h" ]] || {
   echo "managed libkrun checkout is missing: $source_dir" >&2
-  echo "Populate .build-deps/libkrun using the repository dependency workflow first." >&2
+  echo "Run scripts/fetch_libkrun.sh first." >&2
   exit 1
 }
 
-source_status() {
-  # .checkout-* is mise's own checkout stamp, not libkrun source state.
-  git -C "$source_dir" status --porcelain=v1 --untracked-files=all -- . ':(exclude).checkout-*'
-}
 
-[[ -z "$(source_status)" ]] || {
+[[ -z "$(libkrun_source_status "$source_dir")" ]] || {
   echo "Commit libkrun source changes before building so installed provenance identifies exact source." >&2
-  source_status >&2
+  libkrun_source_status "$source_dir" >&2
   exit 1
 }
 commit="$(git -C "$source_dir" rev-parse HEAD)"
@@ -42,15 +44,15 @@ trap 'rm -f "$libclang_link"' EXIT
 PATH="$lld_prefix/bin:$llvm_prefix/bin:$PATH" \
   LIBCLANG_PATH="$llvm_prefix/lib" \
   MACOSX_DEPLOYMENT_TARGET=26.0 SDKROOT="$(xcrun --sdk macosx --show-sdk-path)" \
-  make -C "$source_dir" BLK=1 NET=1
+  make -C "$source_dir" "${make_features[@]}"
 rm -f "$libclang_link"
 trap - EXIT
-[[ "$(git -C "$source_dir" rev-parse HEAD)" == "$commit" && -z "$(source_status)" ]] || {
+[[ "$(git -C "$source_dir" rev-parse HEAD)" == "$commit" && -z "$(libkrun_source_status "$source_dir")" ]] || {
   echo "libkrun source changed during the build; refusing ambiguous provenance" >&2
-  source_status >&2
+  libkrun_source_status "$source_dir" >&2
   exit 1
 }
-dylib="$source_dir/target/release/libkrun.1.19.4.dylib"
+dylib="$source_dir/target/release/libkrun.$version.dylib"
 [[ -r "$dylib" ]] || { echo "missing build output $dylib" >&2; exit 1; }
 symbols="$(nm -gU "$dylib")"
 for symbol in _krun_add_net_vmnet_shared _krun_create_ctx2 _krun_request_vmm_stop; do
@@ -59,9 +61,9 @@ done
 {
   echo "repository=$(git -C "$source_dir" remote get-url origin 2>/dev/null || echo local-checkout)"
   echo "commit=$commit"
-  echo "upstream_base=728df8125077d0db44265f6e997c72b81b65c015"
-  echo "version=1.19.4"
-  echo "features=BLK=1 NET=1"
+  echo "upstream_base=$upstream"
+  echo "version=$version"
+  echo "features=$features"
   echo "source_dirty=false"
   echo "source_path=$source_dir"
   echo "source_build_sha256=$(shasum -a 256 "$dylib" | awk '{print $1}')"

@@ -499,8 +499,8 @@
         <div>
           <h3>Networking</h3>
           <ul>
-            <li>Native vmnet on macOS 26<span>Works with no setup through a managed <code>krun</code> network</span></li>
-            <li>Multiple networks<span>Extra attachments become <code>eth1</code>, <code>eth2</code>, …</span></li>
+            <li>Native vmnet on macOS 26<span>Automatic network selection after helper setup</span></li>
+            <li>Up to 16 networks<span>Extra attachments become <code>eth1</code>, <code>eth2</code>, …</span></li>
             <li>Published TCP and UDP ports<span>Through Apple’s <code>SocketForwarder</code></span></li>
             <li>Published Unix sockets<span>Works with <code>--network none</code></span></li>
             <li>SSH agent forwarding with <code>--ssh</code></li>
@@ -536,9 +536,16 @@
         <ul class="reqs">
           <li>An Apple Silicon Mac on macOS 26 or later</li>
           <li>Apple Container 1.5.0 or later</li>
-          <li>Administrator approval, once, for the network helper</li>
+          <li>Administrator approval for network helper installation</li>
         </ul>
-        <p class="setup-note">Networking needs a root-owned copy of the VM helper and a sudo rule that lets only you run it. <code>container-krun-runtime-setup</code> installs both and asks for your password for that step only. Pass <code>--no-network</code> to skip it; containers started with <code>--network none</code> still work.</p>
+        <p class="setup-note">
+          By default, setup uses sudo to install the network helper and a persistent sudo rule
+          that lets your account run the helper as root without a password.
+          Pass <code>--no-network</code> to skip both and start containers with
+          <code>--network none</code>. Setup still uses sudo if you cannot write to the
+          nearest existing parent of the plugin directory or to an existing installation.
+          Restarting Apple Container interrupts running containers.
+        </p>
       </div>
       <div class="tabs">
         <div class="tablist" role="tablist" aria-label="Install method">
@@ -598,7 +605,8 @@ mise install</code></pre>
             </li>
             <li>
               <h3>Build, install, and register</h3>
-              <pre><code>scripts/fetch_libkrun.sh
+              <pre><code>mise exec -- scripts/fetch_libkrun.sh
+mise run doctor
 mise run native:install
 container system stop &amp;&amp; container system start</code></pre>
             </li>
@@ -609,7 +617,7 @@ container system stop &amp;&amp; container system start</code></pre>
   alpine:3.20 echo hello-from-libkrun</code></pre>
             </li>
           </ol>
-          <p class="panel-note">Needs Xcode with Swift 6.2 or later. The build stages the same package a release ships and runs its setup.</p>
+          <p class="panel-note">Needs Swift 6.2+ and the macOS 26+ SDK. mise supplies Python and Rust. The build stages the same package a release ships and runs its setup.</p>
         </div>
       </div>
     </div>

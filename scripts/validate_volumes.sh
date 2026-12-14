@@ -11,7 +11,7 @@ usage() {
   cat <<'USAGE'
 Usage: scripts/validate_volumes.sh [options]
 
-Validate v0.3 named and anonymous Apple volumes through libkrun virtio-blk.
+Validate named and anonymous Apple volumes through libkrun virtio-blk.
 
 Options:
   --install          Build/install the checkout and restart Apple Container first.
@@ -68,109 +68,17 @@ PERSIST2="$PREFIX-persist-2"
 READONLY="$PREFIX-readonly"
 MULTI="$PREFIX-multi"
 REUSE="$PREFIX-reuse"
+NESTED="$PREFIX-nested"
 ANON="$PREFIX-anon"
 RESULT_DIR="$RESULT_ROOT/volumes-${STAMP}-$$"
 ARCHIVE="$RESULT_ROOT/container-krun-runtime-volumes-${STAMP}-$$.tar.gz"
 mkdir -p "$RESULT_DIR"
 
-FAILURES=0
+# shellcheck source=scripts/validation_common.sh
+source "$(dirname "${BASH_SOURCE[0]}")/validation_common.sh"
 declare -a CONTAINERS=()
 declare -a VOLUMES=("$VOL1" "$VOL2")
 declare -a ANON_VOLUMES=()
-
-log() {
-  printf '%s\n' "$*" | tee -a "$RESULT_DIR/progress.txt"
-}
-
-pass() {
-  printf 'PASS: %s\n' "$*" | tee -a "$RESULT_DIR/results.txt"
-}
-
-fail() {
-  printf 'FAIL: %s\n' "$*" | tee -a "$RESULT_DIR/results.txt" >&2
-  FAILURES=$((FAILURES + 1))
-}
-
-run_capture() {
-  local name="$1"
-  local status
-  shift
-  {
-    printf '$'
-    printf ' %q' "$@"
-    printf '\n'
-    "$@"
-    status=$?
-    printf '\nexit_status=%d\n' "$status"
-  } >"$RESULT_DIR/$name.txt" 2>&1
-  return "$status"
-}
-
-expect_success() {
-  local name="$1"
-  shift
-  if run_capture "$name" "$@"; then
-    pass "$name"
-  else
-    fail "$name"
-  fi
-}
-
-expect_failure() {
-  local name="$1"
-  shift
-  if run_capture "$name" "$@"; then
-    fail "$name unexpectedly succeeded"
-  else
-    pass "$name rejected"
-  fi
-}
-
-container_state() {
-  container inspect "$1" 2>/dev/null | python3 -c '
-import json, sys
-try:
-    items = json.load(sys.stdin)
-    print(items[0]["status"]["state"])
-except Exception:
-    raise SystemExit(1)
-' 2>/dev/null
-}
-
-wait_for_state() {
-  local id="$1"
-  local expected="$2"
-  local timeout_seconds="${3:-20}"
-  local deadline=$((SECONDS + timeout_seconds))
-  while ((SECONDS < deadline)); do
-    if [[ "$(container_state "$id" || true)" == "$expected" ]]; then
-      return 0
-    fi
-    sleep 0.1
-  done
-  return 1
-}
-
-wait_for_runtime_cleanup() {
-  local id="$1"
-  local timeout_seconds="${2:-15}"
-  local deadline=$((SECONDS + timeout_seconds))
-  while ((SECONDS < deadline)); do
-    if ! /bin/ps -axo command= | grep -F -- "$id" | grep -Eq 'container-krun-runtime|container-krun-vmm-helper'; then
-      return 0
-    fi
-    sleep 0.25
-  done
-  return 1
-}
-
-list_krun_runtime_dirs() {
-  local directory
-  for directory in /tmp/ckr-*; do
-    [[ -d "$directory" ]] || continue
-    printf '%s\n' "$directory"
-  done | sort
-}
 
 list_volumes() {
   container volume list --quiet 2>/dev/null | sed '/^[[:space:]]*$/d' | sort
@@ -245,7 +153,7 @@ stop_delete_container() {
   fi
 }
 
-log "v0.3 volume validation"
+log "volume validation"
 log "runtime=$RUNTIME image=$IMAGE size=$VOLUME_SIZE"
 
 list_krun_runtime_dirs >"$RESULT_DIR/initial-runtime-dirs.txt"
@@ -334,6 +242,21 @@ else
 fi
 expect_success stats_with_volumes container stats --no-stream "$MULTI"
 stop_delete_container "$MULTI"
+
+# Copying a directory into /work appends its basename, crossing into the
+# volume mounted under the host share. The guest must see the volume's data.
+mkdir -p "$RESULT_DIR/share/cache" "$RESULT_DIR/cache"
+printf 'nested-volume\n' >"$RESULT_DIR/cache/copied.txt"
+share="$(cd "$RESULT_DIR/share" && pwd -P)" || exit 1
+start_container "$NESTED" -v "$VOL2:/work/cache" -v "$share:/work" "$IMAGE" sleep 300
+expect_success nested_directory_copy container copy "$RESULT_DIR/cache" "$NESTED:/work"
+if [[ "$(container exec "$NESTED" cat /work/cache/copied.txt)" == "nested-volume" &&
+      ! -e "$share/cache/copied.txt" ]]; then
+  pass "copy and exec both use the nested volume"
+else
+  fail "copy and exec disagree on the nested volume"
+fi
+stop_delete_container "$NESTED"
 
 # The same Apple volume may be exposed more than once without attaching the
 # same ext4 image twice. Per-destination read-only semantics must still hold.
