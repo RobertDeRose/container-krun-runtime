@@ -852,8 +852,7 @@ public actor KrunRuntimeService {
       }
     }
     guard let controller else { return }
-    await controller.teardownGuest()
-    try? await controller.agent.deleteProcess(id: controller.id, containerID: controller.id)
+    await controller.teardownGuest(deletingInit: true)
     await network?.stopForwarders()
     await controller.shutdownVMM()
     network?.release()

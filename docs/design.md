@@ -178,9 +178,11 @@ could allow the API server to deregister the plugin during teardown.
 Stop cancels pending starts, including outstanding stdio accepts, and waits
 for their resources to be released. Cleanup cancels remaining exec waits. It stops
 relays, unmounts shares, volumes and root in reverse acquisition order, syncs
-the guest and deletes init. It then closes published ports, the guest agent
-and helper control channel, removes the launchd job and owned sockets, shuts
-down the event loop and releases the allocation sessions.
+the guest and deletes init. These guest cleanup calls share a five-second
+deadline, including during partial boot. If the deadline expires, the runtime
+cancels the current RPC and skips remaining guest calls. It closes published
+ports and the helper control channel, removes the launchd job, closes the
+agent and removes owned sockets before releasing the event loop and network sessions.
 
 ## Storage and memory maintenance
 

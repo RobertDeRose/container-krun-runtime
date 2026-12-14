@@ -8,6 +8,7 @@ import Darwin
 import ContainerizationOCI
 import Foundation
 import KrunVMMProtocol
+import NIOPosix
 import SystemPackage
 import Testing
 
@@ -510,7 +511,8 @@ private actor MountRecorder: KrunGuestMountAgent {
 
   init(failAt: Int) { self.failAt = failAt }
   func mkdir(path: String, all: Bool, perms: UInt32) {}
-  func sync() {}
+  func sync() { released.append("sync") }
+  func deleteProcess(id: String, containerID: String?) { released.append(id) }
   func mount(_ mount: ContainerizationOCI.Mount) throws {
     try acquire(mount.destination)
   }
@@ -544,11 +546,41 @@ func guestTeardownReversesOnlySuccessfulAcquisitions(failAt: Int) async throws {
     }
     try await guest.startRelays(relays, agent: agent)
   } catch FixtureError.failure {}
-  await guest.teardown(agent: agent)
+  let initID = failAt == 5 ? "init" : nil
+  await guest.teardown(agent: agent, log: Logger(label: "mount-test"), initID: initID)
   let acquired = await agent.acquired
   let released = await agent.released
   #expect(acquired.count == failAt)
-  #expect(released == Array(acquired.reversed()))
+  let finalSteps = initID == nil ? ["sync"] : ["sync", "init"]
+  #expect(released == Array(acquired.reversed()) + finalSteps)
+}
+
+@Test func silentGuestCannotHoldTeardown() async throws {
+  var guest = KrunGuestResources()
+  try await guest.mount(MountRecorder(failAt: 1), .init(destination: "/root"))
+  var pair: [Int32] = [-1, -1]
+  try #require(socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0)
+  let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
+  let peer = FileHandle(fileDescriptor: pair[1], closeOnDealloc: true)
+  let agent = try await Vminitd(
+    connection: FileHandle(fileDescriptor: pair[0], closeOnDealloc: false), group: group
+  )
+  // Send HTTP/2 SETTINGS but withhold the unmount reply.
+  try peer.write(contentsOf: Data([0, 0, 0, 4, 0, 0, 0, 0, 0]))
+  let rescue = Task {
+    do { try await Task.sleep(for: .seconds(2)) } catch { return }
+    Issue.record("teardown still needed a reply from the guest")
+    try? peer.close()
+  }
+  await guest.teardown(agent: agent, log: Logger(label: "silent-guest"), timeout: .milliseconds(100))
+  var request = [UInt8](repeating: 0, count: 4096)
+  let count = recv(peer.fileDescriptor, &request, request.count, MSG_DONTWAIT)
+  #expect(Data(request.prefix(max(0, count))).range(of: Data("/root".utf8)) != nil)
+  try? await agent.close()
+  rescue.cancel()
+  await rescue.value
+  try? peer.close()
+  try await group.shutdownGracefully()
 }
 
 private func withBootedService(_ body: (KrunRuntimeService) async throws -> Void) async throws {

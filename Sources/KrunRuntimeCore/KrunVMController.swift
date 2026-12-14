@@ -260,11 +260,11 @@ public final class KrunVMController: @unchecked Sendable {
         )
       } catch {
         if let cleanupAgent {
-          await guest.teardown(agent: cleanupAgent)
-          try? await cleanupAgent.close()
+          await guest.teardown(agent: cleanupAgent, log: log)
         }
         try? helperControl?.close()
         helper.stop(log: log)
+        try? await cleanupAgent?.close()
         KrunUnixSocketRelays.cleanupHostPaths(socketRelays)
         try? await group.shutdownGracefully()
         try? FileManager.default.removeItem(at: layout.directory)
@@ -370,8 +370,8 @@ public final class KrunVMController: @unchecked Sendable {
     }
   }
 
-  func teardownGuest() async {
-    await guest.teardown(agent: agent)
+  func teardownGuest(deletingInit: Bool = false) async {
+    await guest.teardown(agent: agent, log: log, initID: deletingInit ? id : nil)
   }
 
   /// Stops relays, unmounts guest filesystems and releases the VM.
@@ -424,9 +424,9 @@ public final class KrunVMController: @unchecked Sendable {
 
   /// Stops the helper and releases host resources after guest teardown.
   public func shutdownVMM() async {
-    try? await agent.close()
     try? helperControl.close()
     helper.stop(log: log)
+    try? await agent.close()
     KrunUnixSocketRelays.cleanupHostPaths(socketRelays)
     try? await eventLoopGroup.shutdownGracefully()
     try? FileManager.default.removeItem(at: socketLayout.directory)
@@ -703,6 +703,7 @@ protocol KrunGuestMountAgent: Sendable {
   func relaySocket(port: UInt32, configuration: UnixSocketConfiguration) async throws
   func stopSocketRelay(configuration: UnixSocketConfiguration) async throws
   func sync() async throws
+  func deleteProcess(id: String, containerID: String?) async throws
 }
 
 extension Vminitd: KrunGuestMountAgent {}
@@ -725,9 +726,36 @@ struct KrunGuestResources: Sendable {
     }
   }
 
-  func teardown(agent: any KrunGuestMountAgent) async {
-    for relay in relays.reversed() { try? await agent.stopSocketRelay(configuration: relay) }
-    for path in mounts.reversed() { try? await agent.umount(path: path, flags: 0) }
-    try? await agent.sync()
+  /// Shares one deadline across the cancellable guest RPCs, including partial boot.
+  func teardown(
+    agent: any KrunGuestMountAgent, log: Logger, initID: String? = nil, timeout: Duration = .seconds(5)
+  ) async {
+    await withTaskGroup(of: Bool.self) { group in
+      group.addTask {
+        for relay in relays.reversed() {
+          guard !Task.isCancelled else { return false }
+          try? await agent.stopSocketRelay(configuration: relay)
+        }
+        for path in mounts.reversed() {
+          guard !Task.isCancelled else { return false }
+          try? await agent.umount(path: path, flags: 0)
+        }
+        guard !Task.isCancelled else { return false }
+        try? await agent.sync()
+        if let initID, !Task.isCancelled {
+          try? await agent.deleteProcess(id: initID, containerID: initID)
+        }
+        return true
+      }
+      group.addTask {
+        try? await Task.sleep(for: timeout)
+        return false
+      }
+      let finished = await group.next()
+      group.cancelAll()
+      if finished != true {
+        log.warning("guest teardown interrupted, continuing host cleanup")
+      }
+    }
   }
 }
