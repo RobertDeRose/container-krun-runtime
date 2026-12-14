@@ -151,7 +151,9 @@ configured default, or SIGTERM. A grace-period timeout triggers SIGKILL.
 
 The controller and init monitor have independent connections. When the
 controller confirms exit, the runtime keeps that status and cancels any
-redundant monitor RPC. The monitor still drains output and releases resources.
+redundant monitor RPC. A monitor failure during stop waits for the controller
+result before publishing an error. A confirmed exit still drains output
+before either current or late waiters receive the status.
 
 If a stop RPC fails, the runtime checks for exit on the other connection
 first. A timeout leaves init under observation and selects that connection
@@ -164,11 +166,12 @@ the grace period locally. Once the wait finishes, draining output cannot
 trigger SIGKILL.
 
 Each successful process wait allows up to three seconds for output to drain.
-Stdout and stderr share a writer that limits pending pipe data to
-`PIPE_BUF` bytes. Socket sends use per-call nonblocking mode. This keeps
-shutdown cancellable and preserves the blocking mode of descriptors the
-client retains. The process closes its connections and returns leases once,
-even after a failed wait.
+Stdout and stderr share a writer that limits pending data in anonymous pipes
+to `PIPE_BUF` bytes. Socket sends use per-call nonblocking mode. Named FIFOs
+do not expose queued bytes through `st_size` on macOS. A client supplying one
+for output must open it in nonblocking mode. The runtime rejects blocking
+named FIFOs before leasing ports and preserves the flags on client descriptors.
+The process closes its connections and returns leases once, even after a failed wait.
 
 Only the result is retained for late waiters. Natural init exit
 starts the same cleanup as explicit stop. The process-owned wait can finish

@@ -42,7 +42,7 @@ public actor KrunRuntimeService {
   private var stopTask: Task<Void, Error>?
   private var retryStopOnMonitor = false
   private var initWait: Task<ExitStatus, Error>?
-  private var confirmedInitExit: ExitStatus?
+  private var stopRequest: Task<StopOutcome, Never>?
   private var stopTimer: Task<Void, Error>?
   private var network: KrunNetworkResources?
   private var lifecycleStartedAt: ContinuousClock.Instant?
@@ -155,7 +155,6 @@ public actor KrunRuntimeService {
   func registerContainer(_ config: ContainerConfiguration, stdio: [FileHandle?]) {
     self.config = config
     retryStopOnMonitor = false
-    confirmedInitExit = nil
     processes = [config.id: .registered(config.initProcess, stdio)]
     state = .booted
   }
@@ -333,7 +332,13 @@ public actor KrunRuntimeService {
         // The grace period ends at guest exit, before output drains.
         initWait = nil
         stopTimer?.cancel()
-        if let confirmedInitExit { result = .success(confirmedInitExit) }
+        // Only a failed wait needs the controller's answer. A successful monitor
+        // must be free to close before the last signal RPC returns.
+        if case .failure = result, let stopRequest,
+          case .confirmed(let status, _) = await stopRequest.value
+        {
+          result = .success(status)
+        }
       }
       if case .success = result { await io.waitForOutput() }
       if !isInit && !Task.isCancelled {
@@ -556,13 +561,47 @@ public actor KrunRuntimeService {
       _ = await start.result
     }
     guard case .running(let monitor, let wait) = processes[id] else { return }
+    // Share only the RPCs. The monitor owns output drain and must never
+    // wait for the outer stop task, which joins the monitor below.
+    let response = Task { await sendStop(request, id: id, agent: agent, monitor: monitor) }
+    stopRequest = response
+    defer { stopRequest = nil }
+    switch await response.value {
+    case .confirmed(_, let signalError):
+      initWait?.cancel()
+      if let signalError {
+        _ = await wait.result
+        throw signalError
+      }
+    case .signaled:
+      break
+    case .rejected(let error):
+      if initWait == nil { _ = await wait.result }
+      throw error
+    case .unreachable(let error):
+      wait.cancel()
+      _ = await wait.result
+      throw error
+    }
+    _ = try await wait.value
+  }
+
+  private enum StopOutcome {
+    case confirmed(ExitStatus, signalError: (any Error)?)
+    case signaled
+    case rejected(any Error)
+    case unreachable(any Error)
+  }
+
+  private func sendStop(
+    _ request: KrunStopRequest, id: String, agent: any KrunProcessAgent, monitor: any KrunProcessAgent
+  ) async -> StopOutcome {
     do {
       if retryStopOnMonitor {
         try await retryStop(request, id: id, monitor: monitor)
-      } else {
-        let status = try await request.send(to: agent, id: id)
-        confirmInitExit(status)
+        return .signaled
       }
+      return .confirmed(try await request.send(to: agent, id: id), signalError: nil)
     } catch let stopError {
       // A broken controller connection says nothing about the separate init
       // connection. Probe the other channel first and retry on a live one.
@@ -570,29 +609,16 @@ public actor KrunRuntimeService {
         let probe = useMonitor ? monitor : agent
         do {
           let status = try await probe.waitProcess(id: id, containerID: id, timeoutInSeconds: 1)
-          confirmInitExit(status)
+          return .confirmed(status, signalError: stopError)
         } catch let error as ContainerizationError where error.code == .timeout {
           retryStopOnMonitor = useMonitor
-          throw stopError
+          return .rejected(stopError)
         } catch {
           continue
         }
-        _ = await wait.result
-        throw stopError
       }
-      wait.cancel()
-      _ = await wait.result
-      throw stopError
+      return .unreachable(stopError)
     }
-    _ = try await wait.value
-  }
-
-  // A confirmed exit supersedes the monitor RPC. Its owner still drains output
-  // and publishes the status to current and future waiters.
-  private func confirmInitExit(_ status: ExitStatus) {
-    guard let initWait else { return }
-    confirmedInitExit = status
-    initWait.cancel()
   }
 
   private func retryStop(_ request: KrunStopRequest, id: String, monitor: any KrunProcessAgent) async throws {

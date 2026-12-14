@@ -1,9 +1,32 @@
+import ContainerizationError
 import Darwin
 import Foundation
 import KrunVMMProtocol
 import Testing
 
 @testable import KrunRuntimeCore
+
+@Test func blockingNamedFIFOIsRejectedBeforeLeasingOutput() async throws {
+  let path = "/tmp/ckr-\(UUID().uuidString)"
+  try #require(mkfifo(path, 0o600) == 0)
+  let reader = open(path, O_RDONLY | O_NONBLOCK)
+  try #require(reader >= 0)
+  defer { close(reader) }
+  let writer = try FileHandle(forWritingTo: URL(filePath: path))
+  defer { try? writer.close() }
+  // A FIFO remains a filesystem object even after its last name is gone.
+  try #require(unlink(path) == 0)
+  let pool = KrunPortPool(entries: [.init(port: 123, path: path + ".sock")])
+  do {
+    let io = try await KrunProcessIO.prepare(hostHandles: [nil, writer], terminal: false, pool: pool)
+    await io.close()
+    Issue.record("accepted a blocking named FIFO")
+  } catch let error as ContainerizationError {
+    #expect(error.code == .unsupported)
+    #expect(fcntl(writer.fileDescriptor, F_GETFL) & O_NONBLOCK == 0)
+  }
+  #expect(try await pool.take(1).first?.port == 123)
+}
 
 @Test func outputDrainPreservesAllCompletedOutput() async {
   let tasks = (0..<2).map { _ in

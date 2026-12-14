@@ -284,6 +284,9 @@ Copy operations use the most specific mount. Copy-in respects a read-only root a
 mount's permissions. A writable child volume remains accessible under a tmpfs mount. Copy rejects
 paths on tmpfs itself and generated file binds such as `/.cz-init` and the forwarded SSH socket.
 
+Clients passing a named FIFO for stdout or stderr must open it in nonblocking mode. The standard
+Apple CLI uses anonymous pipes and needs no special configuration.
+
 See the [runtime design](docs/design.md), [native networking guide](docs/native-vmnet.md)
 and [validation procedures](docs/validation.md).
 

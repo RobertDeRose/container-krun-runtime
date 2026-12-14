@@ -194,10 +194,29 @@ public final class KrunProcessIO: @unchecked Sendable {
     self.stderrPort = ports[2]
   }
 
+  private static func validateOutput(_ handle: FileHandle) throws {
+    let fd = handle.fileDescriptor
+    var info = stat()
+    guard fstat(fd, &info) == 0 else {
+      throw ContainerizationError(.invalidArgument, message: "invalid output descriptor")
+    }
+    guard info.st_mode & mode_t(S_IFMT) == mode_t(S_IFIFO) else { return }
+    // Only anonymous pipes expose queued bytes through st_size. A blocking
+    // FIFO write cannot be canceled, and changing its flags affects the client.
+    var pipe = pipe_fdinfo()
+    let size = Int32(MemoryLayout.size(ofValue: pipe))
+    if proc_pidfdinfo(getpid(), fd, PROC_PIDFDPIPEINFO, &pipe, size) == size { return }
+    let flags = fcntl(fd, F_GETFL)
+    guard flags >= 0, flags & O_NONBLOCK != 0 else {
+      throw KrunFeatureGate.unsupported("blocking named FIFO output")
+    }
+  }
+
   /// Opens host listeners before the guest process is created.
   ///
   /// - Parameters:
   ///   - inputHandles: Stdin, stdout and stderr in order. Nil entries omit streams.
+  ///     Named FIFOs used for output must already be nonblocking.
   ///   - terminal: Merges stderr into stdout and forbids a separate stderr handle.
   ///   - pool: The VM's stdio mappings.
   /// - Returns: A session the caller must close even if process creation fails.
@@ -239,6 +258,9 @@ public final class KrunProcessIO: @unchecked Sendable {
     let needed = needsStream.filter { $0 }.count
     let leases: [KrunPortPool.Lease]
     do {
+      for output in hostHandles.dropFirst().compactMap({ $0 }) {
+        try validateOutput(output)
+      }
       leases = try await pool.take(needed)
     } catch {
       await processLog?.close()

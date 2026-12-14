@@ -652,13 +652,16 @@ private func withBootedService(_ body: (KrunRuntimeService) async throws -> Void
 }
 
 private actor ProcessAgent: KrunProcessAgent {
-  enum Behavior { case running, rejectSignal, exitBeforeSignal, failedWait, disconnected, exit }
+  enum Behavior {
+    case running, rejectSignal, exitBeforeSignal, failedWait, disconnected, exit, delayedExit, delayedFailure
+  }
   private var behavior: Behavior
   private(set) var signals: [Int32] = []
   private(set) var closes = 0
   private(set) var deletes = 0
   private let exit = AsyncStream<Void>.makeStream()
   private let closed = AsyncStream<Void>.makeStream()
+  private let waiting = AsyncStream<Void>.makeStream()
   private let exitSignal: Int32
 
   init(_ behavior: Behavior, exitSignal: Int32 = SIGKILL) {
@@ -667,6 +670,7 @@ private actor ProcessAgent: KrunProcessAgent {
   }
 
   func releaseWait() { exit.continuation.finish() }
+  func waitUntilCalled() async { for await _ in waiting.stream {} }
 
   func signalProcess(id: String, containerID: String?, signal: Int32) async throws {
     signals.append(signal)
@@ -683,7 +687,11 @@ private actor ProcessAgent: KrunProcessAgent {
 
   func waitProcess(id: String, containerID: String?, timeoutInSeconds: Int64?) async throws -> Containerization.ExitStatus {
     if closes > 0 { throw FixtureError.failure }
+    waiting.continuation.finish()
     switch behavior {
+    case .delayedExit, .delayedFailure:
+      for await _ in exit.stream {}
+      if behavior == .delayedFailure { throw FixtureError.failure }
     case .running, .disconnected:
       if timeoutInSeconds != nil {
         if behavior == .disconnected { throw FixtureError.failure }
@@ -780,6 +788,47 @@ func confirmedInitExitReleasesSilentMonitor(signalFailed: Bool) async throws {
   }
 }
 
+@Test func monitorFailureDuringStopKeepsControllerExit() async throws {
+  try await withBootedService { service in
+    let monitor = ProcessAgent(.delayedFailure)
+    let controller = ProcessAgent(.delayedExit)
+    let io = try await KrunProcessIO.prepare(hostHandles: [], terminal: false, pool: .init(entries: []))
+    await service.monitorProcess(id: "init", containerID: "init", agent: monitor, io: io)
+    let waiter = Task { try await service.waitForProcess("init") }
+    let request = try KrunStopRequest(options: .default, defaultSignal: nil)
+    let stop = await service.beginStop {
+      try await service.stopGuest(request, id: "init", agent: controller)
+    }
+    await controller.waitUntilCalled()
+    await monitor.releaseWait()
+    try await Task.sleep(for: .milliseconds(30))
+    await controller.releaseWait()
+    try await stop.value
+    #expect(try await waiter.value.exitCode == 42)
+    #expect(try await service.waitForProcess("init").exitCode == 42)
+    #expect(await monitor.closes == 1)
+  }
+}
+
+// A leaked writer must fail the test even when all expected bytes arrived.
+private func readPipe(_ handle: FileHandle, until deadline: ContinuousClock.Instant) throws -> Data {
+  let fd = handle.fileDescriptor
+  var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+  var buffer = [UInt8](repeating: 0, count: 16 * 1024)
+  var output = Data()
+  while ContinuousClock.now < deadline {
+    let ready = poll(&descriptor, 1, 50)
+    if ready == 0 || ready < 0 && errno == EINTR { continue }
+    guard ready > 0 else { throw FixtureError.failure }
+    let count = read(fd, &buffer, buffer.count)
+    if count == 0 { return output }
+    if count < 0 && errno == EINTR { continue }
+    guard count > 0 else { throw FixtureError.failure }
+    output.append(contentsOf: buffer.prefix(count))
+  }
+  throw ContainerizationError(.timeout, message: "pipe reader did not reach EOF")
+}
+
 @Test(arguments: [false, true])
 func stoppedExecReleasesBlockedOutputAndKeepsItsStatus(readerResumes: Bool) async throws {
   try await withBootedService { service in
@@ -817,17 +866,21 @@ func stoppedExecReleasesBlockedOutputAndKeepsItsStatus(readerResumes: Bool) asyn
 
     let agent = ProcessAgent(.exit)
     await service.monitorProcess(id: "exec", containerID: "init", agent: agent, io: io)
-    if readerResumes {
-      let reader = Task.detached { try pipe.fileHandleForReading.readToEnd() }
-      #expect(try await service.waitForProcess("exec").exitCode == 42)
-      #expect(try await reader.value == payload + payload)
-    }
+    let deadline = ContinuousClock.now.advanced(by: .seconds(4))
     // Rescue a stalled relay so a failed assertion cannot hang the test runner.
     let watchdog = Task {
-      do { try await Task.sleep(for: .seconds(2)) } catch { return }
+      do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
       Issue.record("stop waited for the attached output reader")
-      try? retained.close()
-      _ = try? pipe.fileHandleForReading.readToEnd()
+      if !readerResumes {
+        try? retained.close()
+        _ = try? readPipe(pipe.fileHandleForReading, until: .now.advanced(by: .seconds(1)))
+      }
+    }
+    defer { watchdog.cancel() }
+    if readerResumes {
+      let reader = Task.detached { try readPipe(pipe.fileHandleForReading, until: deadline) }
+      #expect(try await reader.value == payload + payload)
+      #expect(try await service.waitForProcess("exec").exitCode == 42)
     }
     try await service.beginStop {}.value
     watchdog.cancel()
@@ -849,9 +902,12 @@ func stoppedExecReleasesBlockedOutputAndKeepsItsStatus(readerResumes: Bool) asyn
     for n in 0..<32 {
       let id = "exec-\(n)"
       let failed = n.isMultiple(of: 2)
-      let agent = ProcessAgent(failed ? .failedWait : .exit)
+      let agent = ProcessAgent(failed ? .delayedFailure : .delayedExit)
       let io = try await KrunProcessIO.prepare(hostHandles: [FileHandle.nullDevice], terminal: false, pool: pool)
       await service.monitorProcess(id: id, containerID: "init", agent: agent, io: io)
+      await agent.waitUntilCalled()
+      await #expect(throws: (any Error).self) { try await pool.take(1) }
+      await agent.releaseWait()
       for _ in 0..<2 {
         if failed {
           await #expect(throws: FixtureError.self) { try await service.waitForProcess(id) }
