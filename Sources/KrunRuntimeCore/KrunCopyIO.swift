@@ -25,13 +25,15 @@ enum KrunCopyOperations {
     let isArchive = sourceIsDirectory.boolValue
 
     let agent = controller.agent
+    let paths = try KrunContainerPath(controller: controller)
     let target = try await copyInDestination(
-      source: source, destination: destination, sourceIsDirectory: isArchive,
-      guestDestination: KrunContainerPath.resolve(controller: controller, path: destination),
-      agent: agent
-    )
+      source: source, destination: destination, sourceIsDirectory: isArchive, paths: paths
+    ) { guestPath in
+      let stat = try await agent.stat(root: guestPath.root, path: guestPath.path)
+      return (stat.mode & UInt32(S_IFMT)) == UInt32(S_IFDIR)
+    }
     // Appending the basename can cross into a different mount.
-    let guestPath = try KrunContainerPath.resolve(controller: controller, path: target)
+    let guestPath = try paths.resolve(target)
     if guestPath.readOnly {
       throw ContainerizationError(
         .invalidArgument, message: "copyIn: destination is read-only: \(target.path)"
@@ -75,7 +77,7 @@ enum KrunCopyOperations {
       )
     }
 
-    let guestPath = try KrunContainerPath.resolve(controller: controller, path: source)
+    let guestPath = try KrunContainerPath(controller: controller).resolve(source)
     let agent = controller.agent
 
     // libkrun forwards all guest-to-host streams on one muxer thread. Learn the
@@ -168,23 +170,24 @@ enum KrunCopyOperations {
     await channel.close()
   }
 
-  private static func copyInDestination(
-    source: URL,
-    destination: URL,
-    sourceIsDirectory: Bool,
-    guestDestination: KrunResolvedContainerPath,
-    agent: Vminitd
+  static func copyInDestination(
+    source: URL, destination: URL, sourceIsDirectory: Bool, paths: KrunContainerPath,
+    isDirectory: (KrunResolvedContainerPath) async throws -> Bool
   ) async throws -> URL {
-    let stat: ContainerizationOS.Stat?
-    do {
-      stat = try await agent.stat(root: guestDestination.root, path: guestDestination.path)
-    } catch let error as ContainerizationError where error.code == .notFound {
-      stat = nil
+    let destinationIsDirectory: Bool?
+    if paths.isTmpfsRoot(destination) {
+      destinationIsDirectory = true
+    } else {
+      let guestPath = try paths.resolve(destination)
+      do {
+        destinationIsDirectory = try await isDirectory(guestPath)
+      } catch let error as ContainerizationError where error.code == .notFound {
+        destinationIsDirectory = nil
+      }
     }
-
     return try copyInDestination(
       source: source, destination: destination, sourceIsDirectory: sourceIsDirectory,
-      destinationIsDirectory: stat.map { ($0.mode & UInt32(S_IFMT)) == UInt32(S_IFDIR) }
+      destinationIsDirectory: destinationIsDirectory
     )
   }
 

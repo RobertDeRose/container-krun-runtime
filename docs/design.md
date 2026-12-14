@@ -74,9 +74,12 @@ Copy and published sockets run through vminitd outside the process mount
 namespace. They select the last covering mount using whole path components.
 A tmpfs or other guest-only filesystem has no staging root, so access fails
 instead of reaching hidden files. A more specific staged bind remains accessible.
-Copy-in appends the source basename for an existing directory and resolves that
-final path again. The selected mount determines write permission. Outside mounts,
-copy-in honors the root's read-only flag.
+Copy-in appends the source basename for an existing directory and resolves the
+final path again. A tmpfs mount point is itself a directory, so copying a host
+directory named `cache` into a tmpfs at `/work` can reach a volume at `/work/cache`.
+Copy rejects generated file binds such as `/.cz-init` and the forwarded SSH
+socket. It cannot use these files as staging directories. The selected mount
+determines write permission. Outside mounts, copy-in honors the root's read-only flag.
 
 ## Networking
 

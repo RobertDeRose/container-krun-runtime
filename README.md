@@ -281,8 +281,8 @@ Each sandbox has one runtime plugin and a separate Interactive launchd job runni
 The VM reserves port `1024` for vminitd, 96 stdio streams (32 processes using all three streams),
 eight simultaneous copy channels and one mapping per published socket or active SSH relay.
 Copy operations use the most specific mount. Copy-in respects a read-only root and the final
-mount's permissions. A writable child mount remains writable. Copy and socket access to files
-hidden by tmpfs is unsupported.
+mount's permissions. A writable child volume remains accessible under a tmpfs mount. Copy rejects
+paths on tmpfs itself and generated file binds such as `/.cz-init` and the forwarded SSH socket.
 
 See the [runtime design](docs/design.md), [native networking guide](docs/native-vmnet.md)
 and [validation procedures](docs/validation.md).

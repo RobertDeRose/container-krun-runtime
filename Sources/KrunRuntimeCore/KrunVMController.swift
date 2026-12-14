@@ -165,10 +165,6 @@ public final class KrunVMController: @unchecked Sendable {
       }
       let memoryBytes = config.resources.memoryInBytes + KrunDefaults.memoryOverheadBytes
       let memoryMiB64 = (memoryBytes + mib - 1) / mib
-      // Reject inconsistent mount layouts before starting a helper.
-      _ = try KrunContainerPath.mounts(
-        for: config, volumeAttachments: volumeAttachments, virtioFSShares: virtioFSShares
-      )
       try KrunUnixSocketRelays.prepareHostPaths(socketRelays)
 
       let helperConfig = KrunVMMConfig(

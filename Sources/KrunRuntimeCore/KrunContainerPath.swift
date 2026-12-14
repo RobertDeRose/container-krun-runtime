@@ -15,41 +15,51 @@ struct KrunResolvedContainerPath: Sendable {
   }
 }
 
-enum KrunContainerPath {
-  /// Translates a path from the container mount namespace to the guest filesystem
-  /// root and path that vminitd can access. Block-backed volumes and virtiofs
-  /// shares are staged outside the rootfs and bind-mounted into the OCI
-  /// namespace, so operations that run in vminitd's namespace must use the
-  /// staging mount as their root.
-  static func resolve(
-    controller: KrunVMController,
-    path: URL
-  ) throws -> KrunResolvedContainerPath {
-    try resolve(
-      config: controller.config,
-      rootPath: controller.rootPath,
-      volumeAttachments: controller.volumeAttachments,
-      virtioFSShares: controller.virtioFSShares,
-      path: path
+/// Translates workload paths to directories accessible from vminitd's namespace.
+struct KrunContainerPath {
+  private let rootPath: String
+  private let readOnly: Bool
+  private let ordered: [ContainerizationOCI.Mount]
+  private let stagedDirectories: Set<String>
+
+  init(controller: KrunVMController) throws {
+    try self.init(
+      config: controller.config, rootPath: controller.rootPath,
+      volumeAttachments: controller.volumeAttachments, virtioFSShares: controller.virtioFSShares,
+      socketMounts: controller.socketMounts
     )
   }
 
-  static func resolve(
+  init(
     config: ContainerConfiguration,
     rootPath: String,
     volumeAttachments: [KrunVolumeAttachment],
     virtioFSShares: [KrunVirtioFSShare] = [],
-    path: URL
-  ) throws -> KrunResolvedContainerPath {
-    let target = FilePath(path.path).lexicallyNormalized()
-    let ordered = try mounts(
-      for: config, volumeAttachments: volumeAttachments, virtioFSShares: virtioFSShares
+    socketMounts: [ContainerizationOCI.Mount] = []
+  ) throws {
+    self.rootPath = rootPath
+    readOnly = config.readOnly
+    ordered = try Self.mounts(
+      for: config, volumeAttachments: volumeAttachments, virtioFSShares: virtioFSShares,
+      socketMounts: socketMounts, wrapWithInit: config.useInit
     )
+    stagedDirectories = Set(volumeAttachments.map(\.stagingPath) + virtioFSShares.map(\.stagingPath))
+  }
+
+  /// An exact tmpfs mount is a directory even though the agent cannot stat it.
+  func isTmpfsRoot(_ path: URL) -> Bool {
+    let target = FilePath(path.path).lexicallyNormalized().string
+    return ordered.last(where: { $0.destination == target })?.type == "tmpfs"
+  }
+
+  func resolve(_ path: URL) throws -> KrunResolvedContainerPath {
+    let target = FilePath(path.path).lexicallyNormalized()
     // The last covering mount is the one visible to the workload.
     guard let mount = ordered.last(where: { target.starts(with: FilePath($0.destination)) }) else {
-      return .init(root: rootPath, path: target.string, readOnly: config.readOnly)
+      return .init(root: rootPath, path: target.string, readOnly: readOnly)
     }
-    guard mount.type == "bind" || mount.type == "none" && mount.options.contains("bind") else {
+    // Generated init and socket binds cover the image but are not directory roots.
+    guard stagedDirectories.contains(mount.source) else {
       throw KrunFeatureGate.unsupported("guest file access under \(mount.destination)")
     }
 
@@ -60,7 +70,7 @@ enum KrunContainerPath {
     )
   }
 
-  /// Builds OCI mounts in application order. Bind sources double as vminitd roots.
+  /// Builds OCI mounts in application order for both the spec and path resolution.
   static func mounts(
     for container: ContainerConfiguration,
     volumeAttachments: [KrunVolumeAttachment],

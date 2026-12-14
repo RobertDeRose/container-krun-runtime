@@ -240,12 +240,11 @@ import Testing
   let process = ProcessConfiguration(executable: "/bin/true", arguments: [], environment: [])
   let container = ContainerConfiguration(id: "path-test", image: image, process: process)
 
-  let resolved = try KrunContainerPath.resolve(
+  let resolved = try KrunContainerPath(
     config: container,
     rootPath: "/run/container/path-test/rootfs",
-    volumeAttachments: [],
-    path: URL(filePath: "/var/lib/example/data.txt")
-  )
+    volumeAttachments: []
+  ).resolve(URL(filePath: "/var/lib/example/data.txt"))
 
   #expect(resolved.root == "/run/container/path-test/rootfs")
   #expect(resolved.path == "/var/lib/example/data.txt")
@@ -284,12 +283,11 @@ import Testing
     readOnly: true
   )
 
-  let resolved = try KrunContainerPath.resolve(
+  let resolved = try KrunContainerPath(
     config: container,
     rootPath: "/run/container/volume-path-test/rootfs",
-    volumeAttachments: [attachment],
-    path: URL(filePath: "/var/lib/data/subdir/file.txt")
-  )
+    volumeAttachments: [attachment]
+  ).resolve(URL(filePath: "/var/lib/data/subdir/file.txt"))
 
   #expect(resolved.root == "/run/container/volume-path-test/volumes/0")
   #expect(resolved.path == "/subdir/file.txt")

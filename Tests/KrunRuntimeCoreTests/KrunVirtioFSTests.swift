@@ -94,13 +94,12 @@ private func virtioFSTestContainer(id: String) -> ContainerConfiguration {
   ]
   let shares = try KrunVirtioFSLayout.shares(for: container)
 
-  let resolved = try KrunContainerPath.resolve(
+  let resolved = try KrunContainerPath(
     config: container,
     rootPath: "/run/container/virtiofs-path/rootfs",
     volumeAttachments: [],
-    virtioFSShares: shares,
-    path: URL(filePath: "/workspace/subdir/file.txt")
-  )
+    virtioFSShares: shares
+  ).resolve(URL(filePath: "/workspace/subdir/file.txt"))
 
   #expect(resolved.root == "/run/container/virtiofs-path/virtiofs/0")
   #expect(resolved.path == "/subdir/file.txt")
@@ -120,6 +119,56 @@ private func virtioFSTestContainer(id: String) -> ContainerConfiguration {
     _ = try KrunVirtioFSLayout.shares(for: container)
   }
 }
+@Test func generatedBindsDoNotExposeUnderlyingImageFiles() throws {
+  var config = virtioFSTestContainer(id: "generated-binds")
+  config.ssh = true
+  let initFile = URL(filePath: "/.cz-init")
+  let socket = URL(filePath: KrunUnixSocketRelays.sshGuestPath)
+  let image = try KrunContainerPath(config: config, rootPath: "/root", volumeAttachments: [])
+  #expect(try image.resolve(initFile).root == "/root")
+  #expect(try image.resolve(socket).root == "/root")
+
+  config.useInit = true
+  let relays = try KrunUnixSocketRelays.make(
+    config: config, dynamicEnv: ["SSH_AUTH_SOCK": "/tmp/agent.sock"], rootPath: "/root",
+    volumeAttachments: []
+  )
+  let mounted = try KrunContainerPath(
+    config: config, rootPath: "/root", volumeAttachments: [],
+    socketMounts: KrunUnixSocketRelays.ociMounts(relays)
+  )
+  for path in [initFile, socket, initFile.appendingPathComponent("child")] {
+    #expect(throws: (any Error).self) { try mounted.resolve(path) }
+  }
+  #expect(try mounted.resolve(URL(filePath: "/.cz-init-old")).root == "/root")
+}
+
+@Test func copyIntoTmpfsCanSelectAWritableChildVolume() async throws {
+  var config = virtioFSTestContainer(id: "tmpfs-parent")
+  config.readOnly = true
+  config.mounts = [
+    .tmpfs(destination: "/work", options: []),
+    .volume(
+      name: "cache", format: "ext4", source: "/tmp/cache.img", destination: "/work/cache", options: []
+    ),
+  ]
+  let volumes = try KrunVolumeLayout.attachments(for: config)
+  let paths = try KrunContainerPath(config: config, rootPath: "/root", volumeAttachments: volumes)
+  let target = try await KrunCopyOperations.copyInDestination(
+    source: URL(filePath: "/host/cache"), destination: URL(filePath: "/work/"),
+    sourceIsDirectory: true, paths: paths
+  ) { _ in
+    Issue.record("tmpfs selection must not stat the hidden rootfs")
+    return false
+  }
+  let resolved = try paths.resolve(target)
+  #expect(resolved.root == volumes.first?.stagingPath)
+  #expect(resolved.path == "/")
+  #expect(!resolved.readOnly)
+  #expect(throws: (any Error).self) { try paths.resolve(URL(filePath: "/work/other")) }
+  #expect(throws: (any Error).self) { try paths.resolve(URL(filePath: "/work")) }
+}
+
 @Test(arguments: [false, true], [false, true])
 func nestedMountsUseTheSameRootsForSpecAndCopy(childFirst: Bool, volumeParent: Bool) throws {
   var config = virtioFSTestContainer(id: "nested")
@@ -137,10 +186,10 @@ func nestedMountsUseTheSameRootsForSpecAndCopy(childFirst: Bool, volumeParent: B
   let mounts = spec.mounts.filter { $0.destination.hasPrefix("/work") }
   #expect(mounts.map(\.destination) == ["/work", "/work/cache"])
   func resolve(_ path: String) throws -> KrunResolvedContainerPath {
-    try KrunContainerPath.resolve(
+    try KrunContainerPath(
       config: config, rootPath: "/root", volumeAttachments: KrunVolumeLayout.attachments(for: config),
-      virtioFSShares: KrunVirtioFSLayout.shares(for: config), path: URL(filePath: path)
-    )
+      virtioFSShares: KrunVirtioFSLayout.shares(for: config)
+    ).resolve(URL(filePath: path))
   }
   #expect(try resolve("/unmounted").readOnly)
   #expect(try resolve("/work/cache-other").readOnly)

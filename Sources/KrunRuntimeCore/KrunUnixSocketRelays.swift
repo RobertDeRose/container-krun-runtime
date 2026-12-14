@@ -33,15 +33,12 @@ enum KrunUnixSocketRelays {
     var relays: [KrunUnixSocketRelay] = []
     relays.reserveCapacity(config.publishedSockets.count + (config.ssh ? 1 : 0))
 
+    let paths = try KrunContainerPath(
+      config: config, rootPath: rootPath, volumeAttachments: volumeAttachments, virtioFSShares: virtioFSShares
+    )
     for published in config.publishedSockets {
       let containerPath = URL(filePath: published.containerPath.string)
-      let guestPath = try KrunContainerPath.resolve(
-        config: config,
-        rootPath: rootPath,
-        volumeAttachments: volumeAttachments,
-        virtioFSShares: virtioFSShares,
-        path: containerPath
-      ).url
+      let guestPath = try paths.resolve(containerPath).url
       try validateGuestSocketPath(guestPath.path)
 
       let hostPath = published.hostPath.string
