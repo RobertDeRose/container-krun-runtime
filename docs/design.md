@@ -85,7 +85,9 @@ Apple's network service allocates addresses, MACs and attachment lifetimes.
 `variant=allocationOnly`. An incompatible built-in `default` request resolves
 to the managed `krun` network. The runtime reuses a compatible one or chooses
 the first nonoverlapping /24 from `192.168.200.0/24` through `192.168.254.0/24`.
-It retries creation after concurrent conflicts. Explicit names must be compatible.
+After each creation conflict, including the third and final attempt, it checks
+for a compatible `krun` network created by another caller. The fallback also
+applies to `--network default`. Other explicit names must be compatible.
 
 The helper creates one native vmnet interface per allocation, up to 16. Guest
 interfaces follow request order. `eth0` supplies the default route, fallback

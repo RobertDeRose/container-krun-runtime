@@ -200,9 +200,10 @@ container run --rm \
   alpine:3.20 ping -c 1 1.1.1.1
 ```
 
-Explicit networks are still honored. They must already exist and use `container-network-vmnet`, NAT mode, and
-`variant=allocationOnly`; incompatible networks fail before allocation with an actionable error. Additional
-compatible networks become `eth1`, `eth2`, and so on. The first interface remains primary.
+Passing `--network default` explicitly uses the same fallback. Every other named network must already
+exist and use `container-network-vmnet`, NAT mode, and `variant=allocationOnly`. Incompatible networks
+fail before allocation. Additional compatible networks become `eth1`, `eth2`, and so on. The first
+interface remains primary.
 Choose an unused subnet for the explicit network below if `192.168.220.0/24` overlaps an existing network.
 
 ```bash

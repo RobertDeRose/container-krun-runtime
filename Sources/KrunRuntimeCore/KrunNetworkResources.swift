@@ -254,7 +254,9 @@ struct KrunNetworkResources: Sendable {
         guard #available(macOS 26, *) else {
           throw error
         }
-        return try await ensureManagedDefaultNetwork(log: log, resourceClient: resourceClient)
+        return try await ensureManagedDefaultNetwork(
+          log: log, list: resourceClient.list, create: resourceClient.create(configuration:)
+        )
       }
     }
 
@@ -263,12 +265,14 @@ struct KrunNetworkResources: Sendable {
     return network
   }
 
-  private static func ensureManagedDefaultNetwork(
+  static func ensureManagedDefaultNetwork(
     log: Logger,
-    resourceClient: ContainerAPIClient.NetworkClient
+    list: () async throws -> [NetworkResource],
+    create: (NetworkConfiguration) async throws -> NetworkResource
   ) async throws -> NetworkResource {
-    for _ in 0..<3 {
-      let networks = try await resourceClient.list()
+    let maxAttempts = 3
+    for attempt in 0...maxAttempts {
+      let networks = try await list()
       if let existing = networks.first(where: {
         $0.id == KrunNetworkPolicy.managedDefaultNetworkName
       }) {
@@ -276,9 +280,11 @@ struct KrunNetworkResources: Sendable {
         return existing
       }
 
+      // The final conflict may mean another bootstrap created krun.
+      guard attempt < maxAttempts else { break }
       let configuration = try KrunNetworkPolicy.managedDefaultConfiguration(existing: networks)
       do {
-        let network = try await resourceClient.create(configuration: configuration)
+        let network = try await create(configuration)
         try KrunNetworkPolicy.validateCompatible(network)
         log.info(
           "created managed default network",
@@ -289,8 +295,6 @@ struct KrunNetworkResources: Sendable {
         )
         return network
       } catch let error as ContainerizationError where error.code == .exists {
-        // Another container may have created `krun`, or another network may have
-        // claimed the selected subnet after our list call. Refresh and retry.
         continue
       }
     }

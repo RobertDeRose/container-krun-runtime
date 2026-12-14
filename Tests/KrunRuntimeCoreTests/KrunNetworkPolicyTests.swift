@@ -1,6 +1,7 @@
 import ContainerResource
 import ContainerizationError
 import ContainerizationExtras
+import Logging
 import Testing
 
 @testable import KrunRuntimeCore
@@ -92,6 +93,33 @@ import Testing
     #expect(error.code == .unsupported)
     #expect(error.message.contains("plugin example-network-plugin"))
   }
+}
+
+@Test(arguments: ["allocationOnly", "reserved", "absent"])
+func finalNetworkConflictChecksTheWinningNetwork(_ variant: String) async throws {
+  var attempts = 0
+  var lists = 0
+  do {
+    let network = try await KrunNetworkResources.ensureManagedDefaultNetwork(
+      log: Logger(label: "default-network"),
+      list: {
+        lists += 1
+        guard attempts == 3, variant != "absent" else { return [] }
+        return [try makeNetwork(name: "krun", variant: variant, subnet: "192.168.200.0/24")]
+      },
+      create: { _ in
+        attempts += 1
+        throw ContainerizationError(.exists, message: "concurrent creation")
+      }
+    )
+    #expect(variant == "allocationOnly")
+    #expect(network.id == "krun")
+  } catch let error as ContainerizationError {
+    #expect(variant != "allocationOnly")
+    #expect(error.code == (variant == "reserved" ? .unsupported : .exists))
+  }
+  #expect(attempts == 3)
+  #expect(lists == 4)
 }
 
 private func makeNetwork(
