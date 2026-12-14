@@ -28,10 +28,10 @@ for the privilege transition and helper installation.
    compatible networks. Keep each allocation session open for the VM lifetime.
 2. Check the kernel, ext4 disks, volume and share layouts, relay paths, CPU and
    memory limits. Add 128 MiB of VM overhead to the container memory limit.
-3. Write `krun-vmm.json` and `krun-vmm.plist` in the bundle. Launchd sends
-   helper output to `krun-vmm.log`. The boot console has its own log.
-4. Listen on `/tmp/ckr-<prefix>-<suffix>/vmm` in a private directory. Start
-   the job and accept its control connection from the runtime user's UID.
+3. Write `krun-vmm.json` and create `krun-vmm.log` in the bundle. Launchd
+   sends helper output to this log. The boot console has its own log.
+4. Listen on `/tmp/ckr-<prefix>-<suffix>/vmm` in a private directory. Write
+   `krun-vmm.plist`, start the job and accept the runtime user's control connection.
    This handshake has its own 30-second deadline. A delayed PID stays pending
    until launchd publishes it, the job exits or the deadline expires.
 5. Dial vminitd through the separate `vminit` socket on guest port `1024`.
@@ -64,9 +64,12 @@ Each host directory gets its own virtio-fs device and staging mount under
 `/run/container/<id>/virtiofs/<n>`. Read-only shares restrict both the export
 and the OCI bind. Use trusted guest kernels with shared host directories.
 
-`KrunContainerPath` builds the mount list used by the OCI spec and by guest file
-operations. It normalizes absolute paths lexically and rejects duplicate user
-destinations. Parents mount before children regardless of declaration order.
+Boot prepares a `KrunContainerPath` layout even when there are no socket relays.
+It normalizes absolute paths lexically and rejects duplicate user destinations.
+Parents mount before children regardless of declaration order. Once relay paths
+are known, boot adds the generated SSH bind if needed. The VM keeps this layout
+for OCI specs and copy operations. Only init gets the optional `/.cz-init` bind.
+Copy sees the mounts used by init.
 For `/work` on a share and `/work/cache` on a volume, `/work/cache/key` resolves
 to `/key` under the volume staging directory. `/work/cache-other` stays on the share.
 
@@ -147,23 +150,25 @@ returns the connected descriptor to the caller without leasing a stdio port.
 
 Stop validates its options and signal before claiming the operation. Concurrent
 stops join the same task. A running init receives the requested signal, its
-configured default, or SIGTERM. A grace-period timeout triggers SIGKILL.
+configured default, or SIGTERM. Each signal delivery has a five-second deadline.
+The requested grace period starts after delivery. If it expires, the runtime
+sends SIGKILL and allows up to five seconds for exit confirmation.
 
-The controller and init monitor have independent connections. When the
-controller confirms exit, the runtime keeps that status and cancels any
-redundant monitor RPC. A monitor failure during stop waits for the controller
-result before publishing an error. A confirmed exit still drains output
-before either current or late waiters receive the status.
+The controller and init monitor have independent connections. Exit confirmation
+on either connection cancels the redundant RPC on the other. The process waiter
+owns output drain and publishes the result once. A monitor error during stop
+waits for the controller's decision before releasing streams or reporting failure.
 
-If a stop RPC fails, the runtime checks for exit on the other connection
-first. A timeout leaves init under observation and selects that connection
-for the next stop. If init has exited or neither connection can reach it,
-teardown proceeds. The caller receives the original stop error.
+If a stop RPC fails, the runtime probes the other connection first, allowing
+one second per probe. A timeout leaves exit unconfirmed. The runtime keeps
+init under observation and selects that connection for the next stop. If the
+original monitor fails, the same waiter resumes observation on the selected
+connection. Further timeouts leave that wait pending. A retry on the monitor
+uses the outstanding wait and local timers. Output drain cannot trigger SIGKILL.
 
-A retry on the monitor reuses its pending wait because the monitor can
-close its connection before the signal reply arrives. The runtime enforces
-the grace period locally. Once the wait finishes, draining output cannot
-trigger SIGKILL.
+If a probe confirms exit or both connections fail, teardown proceeds. The stop
+caller receives the original RPC error. A confirmed exit status remains available
+to current and late process waiters.
 
 Each successful process wait allows up to three seconds for output to drain.
 Stdout and stderr share a writer that limits pending data in anonymous pipes
@@ -179,13 +184,18 @@ while public init waiters stay blocked until cleanup completes. An early reply
 could allow the API server to deregister the plugin during teardown.
 
 Stop cancels pending starts, including outstanding stdio accepts, and waits
-for their resources to be released. Cleanup cancels remaining exec waits. It stops
-relays, unmounts shares, volumes and root in reverse acquisition order, syncs
-the guest and deletes init. These guest cleanup calls share a five-second
-deadline, including during partial boot. If the deadline expires, the runtime
-cancels the current RPC and skips remaining guest calls. It closes published
-ports and the helper control channel, removes the launchd job, closes the
-agent and removes owned sockets before releasing the event loop and network sessions.
+for their resources to be released. Cleanup cancels remaining exec waits.
+Guest teardown then starts its own five-second budget, also used during partial
+boot. It stops relays, unmounts shares, volumes and root in reverse acquisition
+order, syncs the guest and deletes init when appropriate. At the deadline the
+runtime cancels the current RPC and skips remaining guest calls.
+
+Host cleanup closes published ports and the helper control channel, requests
+launchd job removal and checks for process exit. A failed bootout or a helper
+still running after the grace period is logged. Cleanup continues by closing the
+agent, removing owned relay paths, shutting down the event loop, removing the
+socket directory and releasing network sessions. The [native acceptance
+collector](native-vmnet.md#run-the-native-gate) independently verifies job removal.
 
 ## Storage and memory maintenance
 

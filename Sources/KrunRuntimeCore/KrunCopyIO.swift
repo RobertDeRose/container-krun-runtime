@@ -25,7 +25,7 @@ enum KrunCopyOperations {
     let isArchive = sourceIsDirectory.boolValue
 
     let agent = controller.agent
-    let paths = try KrunContainerPath(controller: controller)
+    let paths = controller.paths
     let target = try await copyInDestination(
       source: source, destination: destination, sourceIsDirectory: isArchive, paths: paths
     ) { guestPath in
@@ -77,7 +77,7 @@ enum KrunCopyOperations {
       )
     }
 
-    let guestPath = try KrunContainerPath(controller: controller).resolve(source)
+    let guestPath = try controller.paths.resolve(source)
     let agent = controller.agent
 
     // libkrun forwards all guest-to-host streams on one muxer thread. Learn the

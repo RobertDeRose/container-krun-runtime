@@ -191,8 +191,7 @@ import Testing
   let relays = try KrunUnixSocketRelays.make(
     config: container,
     dynamicEnv: ["SSH_AUTH_SOCK": "/tmp/agent.sock"],
-    rootPath: "/run/container/relay-plan/rootfs",
-    volumeAttachments: []
+    paths: KrunContainerPath(config: container, rootPath: "/run/container/relay-plan/rootfs", volumeAttachments: [])
   )
 
   #expect(relays.count == 2)
@@ -654,6 +653,7 @@ private func withBootedService(_ body: (KrunRuntimeService) async throws -> Void
 private actor ProcessAgent: KrunProcessAgent {
   enum Behavior {
     case running, rejectSignal, exitBeforeSignal, failedWait, disconnected, exit, delayedExit, delayedFailure
+    case rejectOnce, silentAfterKill
   }
   private var behavior: Behavior
   private(set) var signals: [Int32] = []
@@ -662,6 +662,10 @@ private actor ProcessAgent: KrunProcessAgent {
   private let exit = AsyncStream<Void>.makeStream()
   private let closed = AsyncStream<Void>.makeStream()
   private let waiting = AsyncStream<Void>.makeStream()
+  private var recoveryTimedOut = false
+  private let probing = AsyncStream<Void>.makeStream()
+  private let probeReply = AsyncStream<Void>.makeStream()
+  private let observing = AsyncStream<Void>.makeStream()
   private let exitSignal: Int32
 
   init(_ behavior: Behavior, exitSignal: Int32 = SIGKILL) {
@@ -670,10 +674,24 @@ private actor ProcessAgent: KrunProcessAgent {
   }
 
   func releaseWait() { exit.continuation.finish() }
+  func releaseBarriers() {
+    probing.continuation.finish()
+    observing.continuation.finish()
+    releaseProbe()
+    releaseWait()
+  }
+  func waitForProbe() async { for await _ in probing.stream {} }
+  func releaseProbe() { probeReply.continuation.finish() }
+  func waitForObservation() async { for await _ in observing.stream {} }
   func waitUntilCalled() async { for await _ in waiting.stream {} }
 
   func signalProcess(id: String, containerID: String?, signal: Int32) async throws {
     signals.append(signal)
+    if behavior == .rejectOnce {
+      if signals.count == 1 { throw FixtureError.failure }
+      behavior = .exit
+      exit.continuation.finish()
+    }
     if behavior == .rejectSignal || behavior == .disconnected || behavior == .exitBeforeSignal {
       throw FixtureError.failure
     }
@@ -689,7 +707,26 @@ private actor ProcessAgent: KrunProcessAgent {
     if closes > 0 { throw FixtureError.failure }
     waiting.continuation.finish()
     switch behavior {
+    case .rejectOnce:
+      if timeoutInSeconds != nil {
+        probing.continuation.finish()
+        for await _ in probeReply.stream {}
+        throw ContainerizationError(.timeout, message: "still running")
+      }
+      if !recoveryTimedOut {
+        recoveryTimedOut = true
+        throw ContainerizationError(.timeout, message: "exit still unknown on replacement channel")
+      }
+      observing.continuation.finish()
+      for await _ in exit.stream {}
+    case .silentAfterKill:
+      if signals.last != SIGKILL { throw ContainerizationError(.timeout, message: "grace elapsed") }
+      #expect(timeoutInSeconds == 5)
+      observing.continuation.finish()
+      for await _ in exit.stream {}
+      try Task.checkCancellation()
     case .delayedExit, .delayedFailure:
+      if behavior == .delayedFailure && timeoutInSeconds != nil { throw FixtureError.failure }
       for await _ in exit.stream {}
       if behavior == .delayedFailure { throw FixtureError.failure }
     case .running, .disconnected:
@@ -808,6 +845,121 @@ func confirmedInitExitReleasesSilentMonitor(signalFailed: Bool) async throws {
     #expect(try await service.waitForProcess("init").exitCode == 42)
     #expect(await monitor.closes == 1)
   }
+}
+
+@Test(arguments: [false, true])
+func rejectedStopRestoresObservationWhenMonitorFails(beforeProbeReply: Bool) async throws {
+  try await withBootedService { service in
+    let monitor = ProcessAgent(.delayedFailure)
+    let controller = ProcessAgent(.rejectOnce)
+    let io = try await KrunProcessIO.prepare(hostHandles: [], terminal: false, pool: .init(entries: []))
+    await service.monitorProcess(id: "init", containerID: "init", agent: monitor, io: io)
+    let waiter = Task { try await service.waitForProcess("init") }
+    let request = try KrunStopRequest(options: .default, defaultSignal: nil)
+    let watchdog = Task {
+      do { try await Task.sleep(for: .seconds(2)) } catch { return }
+      Issue.record("init observation did not resume")
+      await controller.releaseBarriers()
+      await monitor.releaseWait()
+    }
+    defer { watchdog.cancel() }
+    let first = await service.beginStop {
+      try await service.stopGuest(request, id: "init", agent: controller)
+    }
+    await controller.waitForProbe()
+    if beforeProbeReply { await monitor.releaseWait() }
+    await controller.releaseProbe()
+    await #expect(throws: FixtureError.self) { try await first.value }
+    if !beforeProbeReply { await monitor.releaseWait() }
+    await controller.waitForObservation()
+    #expect(await service.state == .running)
+    #expect(await monitor.closes == 0)
+    let retry = await service.beginStop {
+      try await service.stopGuest(request, id: "init", agent: controller)
+    }
+    try await retry.value
+    #expect(try await waiter.value.exitCode == 42)
+    #expect(try await service.waitForProcess("init").exitCode == 42)
+    #expect(await controller.signals == [SIGTERM, SIGTERM])
+    #expect(await service.state == .stopped)
+    #expect(await monitor.closes == 1)
+    #expect(await controller.closes == 0)
+  }
+}
+
+@Test func monitorExitCancelsSilentPostKillWait() async throws {
+  try await withBootedService { service in
+    let monitor = ProcessAgent(.delayedExit)
+    let controller = ProcessAgent(.silentAfterKill)
+    let io = try await KrunProcessIO.prepare(hostHandles: [], terminal: false, pool: .init(entries: []))
+    await service.monitorProcess(id: "init", containerID: "init", agent: monitor, io: io)
+    let request = try KrunStopRequest(options: .default, defaultSignal: nil)
+    let stop = await service.beginStop {
+      try await service.stopGuest(request, id: "init", agent: controller)
+    }
+    let watchdog = Task {
+      do { try await Task.sleep(for: .seconds(2)) } catch { return }
+      Issue.record("stop still needs a post-kill reply")
+      await controller.releaseBarriers()
+    }
+    defer { watchdog.cancel() }
+    await controller.waitForObservation()
+    await monitor.releaseWait()
+    try await stop.value
+    #expect(await controller.signals == [SIGTERM, SIGKILL])
+    #expect(try await service.waitForProcess("init").exitCode == 42)
+    #expect(await service.state == .stopped)
+  }
+}
+
+@Test(arguments: [false, true])
+func silentSignalRPCFinishesOnExitOrDeadline(exitDuringSignal: Bool) async throws {
+  var pair: [Int32] = [-1, -1]
+  try #require(socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0)
+  let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
+  let peer = FileHandle(fileDescriptor: pair[1], closeOnDealloc: true)
+  let controller = try await Vminitd(
+    connection: FileHandle(fileDescriptor: pair[0], closeOnDealloc: false), group: group
+  )
+  try peer.write(contentsOf: Data([0, 0, 0, 4, 0, 0, 0, 0, 0]))
+  try await withBootedService { service in
+    let monitor = ProcessAgent(.running)
+    let io = try await KrunProcessIO.prepare(hostHandles: [], terminal: false, pool: .init(entries: []))
+    await service.monitorProcess(id: "init", containerID: "init", agent: monitor, io: io)
+    let request = try KrunStopRequest(options: .default, defaultSignal: nil)
+    let stop = await service.beginStop {
+      try await service.stopGuest(request, id: "init", agent: controller)
+    }
+    let watchdog = Task {
+      do { try await Task.sleep(for: .seconds(exitDuringSignal ? 3 : 8)) } catch { return }
+      Issue.record("stop still needs a signal reply")
+      try? peer.close()
+    }
+    defer { watchdog.cancel() }
+    var requestData = Data()
+    let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+    while !requestData.contains(Data("init".utf8)), ContinuousClock.now < deadline {
+      var buffer = [UInt8](repeating: 0, count: 4096)
+      let count = recv(peer.fileDescriptor, &buffer, buffer.count, MSG_DONTWAIT)
+      if count > 0 { requestData.append(contentsOf: buffer.prefix(count)) }
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(requestData.contains(Data("init".utf8)))
+    let waiter = Task { try await service.waitForProcess("init") }
+    if exitDuringSignal {
+      await monitor.releaseWait()
+      try await stop.value
+    } else {
+      await #expect(throws: ContainerizationError.self) { try await stop.value }
+      #expect(await service.state == .running)
+      await monitor.releaseWait()
+    }
+    #expect(try await waiter.value.exitCode == 42)
+    #expect(await service.state == .stopped)
+  }
+  try? await controller.close()
+  try peer.close()
+  try await group.shutdownGracefully()
 }
 
 // A leaked writer must fail the test even when all expected bytes arrived.

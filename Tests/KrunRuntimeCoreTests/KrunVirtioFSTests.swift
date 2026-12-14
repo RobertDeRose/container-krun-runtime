@@ -72,9 +72,8 @@ private func virtioFSTestContainer(id: String) -> ContainerConfiguration {
   let spec = try KrunSpecBuilder.make(
     container: container,
     process: container.initProcess,
-    rootPath: "/run/container/virtiofs-spec/rootfs",
-    volumeAttachments: [],
-    virtioFSShares: shares
+    paths: KrunContainerPath(config: container, rootPath: "/root", volumeAttachments: [], virtioFSShares: shares),
+    wrapWithInit: false
   )
 
   let mount = spec.mounts.first { $0.destination == "/workspace" }
@@ -129,14 +128,19 @@ private func virtioFSTestContainer(id: String) -> ContainerConfiguration {
   #expect(try image.resolve(socket).root == "/root")
 
   config.useInit = true
+  var mounted = try KrunContainerPath(config: config, rootPath: "/root", volumeAttachments: [])
   let relays = try KrunUnixSocketRelays.make(
-    config: config, dynamicEnv: ["SSH_AUTH_SOCK": "/tmp/agent.sock"], rootPath: "/root",
-    volumeAttachments: []
+    config: config, dynamicEnv: ["SSH_AUTH_SOCK": "/tmp/agent.sock"], paths: mounted
   )
-  let mounted = try KrunContainerPath(
-    config: config, rootPath: "/root", volumeAttachments: [],
-    socketMounts: KrunUnixSocketRelays.ociMounts(relays)
-  )
+  mounted.addSocketMounts(KrunUnixSocketRelays.ociMounts(relays))
+  for wrap in [false, true] {
+    let spec = try KrunSpecBuilder.make(
+      container: config, process: config.initProcess, paths: mounted, wrapWithInit: wrap
+    )
+    let destinations = spec.mounts.map(\.destination)
+    #expect(destinations.contains(socket.path))
+    #expect(destinations.contains(initFile.path) == wrap)
+  }
   for path in [initFile, socket, initFile.appendingPathComponent("child")] {
     #expect(throws: (any Error).self) { try mounted.resolve(path) }
   }

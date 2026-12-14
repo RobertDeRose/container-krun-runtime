@@ -20,30 +20,21 @@ public enum KrunSpecBuilder {
     rootPath: String,
     wrapWithInit: Bool = false
   ) throws -> Spec {
-    try make(
-      container: container,
-      process: process,
-      rootPath: rootPath,
-      volumeAttachments: try KrunVolumeLayout.attachments(for: container),
-      virtioFSShares: try KrunVirtioFSLayout.shares(for: container),
-      socketMounts: [],
+    let paths = try KrunContainerPath(
+      config: container, rootPath: rootPath,
+      volumeAttachments: KrunVolumeLayout.attachments(for: container),
+      virtioFSShares: KrunVirtioFSLayout.shares(for: container),
       wrapWithInit: wrapWithInit
     )
+    return try make(container: container, process: process, paths: paths, wrapWithInit: wrapWithInit)
   }
 
   static func make(
     container: ContainerConfiguration,
     process: ProcessConfiguration,
-    rootPath: String,
-    volumeAttachments: [KrunVolumeAttachment],
-    virtioFSShares: [KrunVirtioFSShare] = [],
-    socketMounts: [ContainerizationOCI.Mount] = [],
-    wrapWithInit: Bool = false
+    paths: KrunContainerPath,
+    wrapWithInit: Bool
   ) throws -> Spec {
-    let mounts = try KrunContainerPath.mounts(
-      for: container, volumeAttachments: volumeAttachments, virtioFSShares: virtioFSShares,
-      socketMounts: socketMounts, wrapWithInit: wrapWithInit
-    )
     let caps = try effectiveCapabilities(capAdd: container.capAdd, capDrop: container.capDrop)
     let user: ContainerizationOCI.User
     switch process.user {
@@ -90,8 +81,8 @@ public enum KrunSpecBuilder {
     return Spec(
       process: ociProcess,
       hostname: hostname(for: container),
-      mounts: mounts,
-      root: .init(path: rootPath, readonly: container.readOnly),
+      mounts: wrapWithInit ? paths.initMounts : paths.execMounts,
+      root: .init(path: paths.rootPath, readonly: container.readOnly),
       linux: .init(
         resources: .init(
           memory: .init(limit: Int64(container.resources.memoryInBytes)),

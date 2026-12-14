@@ -27,13 +27,8 @@ public final class KrunVMController: @unchecked Sendable {
   public let socketLayout: KrunSocketLayout
   /// The VM-wide connection for setup and control operations.
   public let agent: Vminitd
-  let volumeAttachments: [KrunVolumeAttachment]
-  let virtioFSShares: [KrunVirtioFSShare]
-  let socketRelays: [KrunUnixSocketRelay]
-
-  var socketMounts: [ContainerizationOCI.Mount] {
-    KrunUnixSocketRelays.ociMounts(socketRelays)
-  }
+  let paths: KrunContainerPath
+  private let socketRelays: [KrunUnixSocketRelay]
 
   private let helper: KrunHelperJob
   private let helperControl: FileHandle
@@ -48,11 +43,9 @@ public final class KrunVMController: @unchecked Sendable {
     id: String,
     bundle: ContainerResource.Bundle,
     config: ContainerConfiguration,
-    rootPath: String,
+    paths: KrunContainerPath,
     socketLayout: KrunSocketLayout,
     agent: Vminitd,
-    volumeAttachments: [KrunVolumeAttachment],
-    virtioFSShares: [KrunVirtioFSShare],
     socketRelays: [KrunUnixSocketRelay],
     helper: KrunHelperJob,
     helperControl: FileHandle,
@@ -63,11 +56,10 @@ public final class KrunVMController: @unchecked Sendable {
     self.id = id
     self.bundle = bundle
     self.config = config
-    self.rootPath = rootPath
+    self.paths = paths
+    self.rootPath = paths.rootPath
     self.socketLayout = socketLayout
     self.agent = agent
-    self.volumeAttachments = volumeAttachments
-    self.virtioFSShares = virtioFSShares
     self.socketRelays = socketRelays
     self.helper = helper
     self.helperControl = helperControl
@@ -135,13 +127,11 @@ public final class KrunVMController: @unchecked Sendable {
       let volumeAttachments = try KrunVolumeLayout.attachments(for: config)
       let virtioFSShares = try KrunVirtioFSLayout.shares(for: config)
       let rootPath = KrunSpecBuilder.guestRootPath(containerID: config.id)
-      let socketRelays = try KrunUnixSocketRelays.make(
-        config: config,
-        dynamicEnv: dynamicEnv,
-        rootPath: rootPath,
-        volumeAttachments: volumeAttachments,
-        virtioFSShares: virtioFSShares
+      var paths = try KrunContainerPath(
+        config: config, rootPath: rootPath, volumeAttachments: volumeAttachments, virtioFSShares: virtioFSShares
       )
+      let socketRelays = try KrunUnixSocketRelays.make(config: config, dynamicEnv: dynamicEnv, paths: paths)
+      paths.addSocketMounts(KrunUnixSocketRelays.ociMounts(socketRelays))
 
       guard FileManager.default.isReadableFile(atPath: selectedHelper) else {
         throw ContainerizationError(
@@ -246,11 +236,9 @@ public final class KrunVMController: @unchecked Sendable {
           id: config.id,
           bundle: bundle,
           config: config,
-          rootPath: rootPath,
+          paths: paths,
           socketLayout: layout,
           agent: agent,
-          volumeAttachments: volumeAttachments,
-          virtioFSShares: virtioFSShares,
           socketRelays: socketRelays,
           helper: helper,
           helperControl: control,

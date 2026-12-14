@@ -26,16 +26,11 @@ enum KrunUnixSocketRelays {
   static func make(
     config: ContainerConfiguration,
     dynamicEnv: [String: String],
-    rootPath: String,
-    volumeAttachments: [KrunVolumeAttachment],
-    virtioFSShares: [KrunVirtioFSShare] = []
+    paths: KrunContainerPath
   ) throws -> [KrunUnixSocketRelay] {
     var relays: [KrunUnixSocketRelay] = []
     relays.reserveCapacity(config.publishedSockets.count + (config.ssh ? 1 : 0))
 
-    let paths = try KrunContainerPath(
-      config: config, rootPath: rootPath, volumeAttachments: volumeAttachments, virtioFSShares: virtioFSShares
-    )
     for published in config.publishedSockets {
       let containerPath = URL(filePath: published.containerPath.string)
       let guestPath = try paths.resolve(containerPath).url

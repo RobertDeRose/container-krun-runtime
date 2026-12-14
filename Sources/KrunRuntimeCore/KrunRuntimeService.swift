@@ -43,7 +43,7 @@ public actor KrunRuntimeService {
   private var retryStopOnMonitor = false
   private var initWait: Task<ExitStatus, Error>?
   private var stopRequest: Task<StopOutcome, Never>?
-  private var stopTimer: Task<Void, Error>?
+  private var recoveryAgent: (any KrunProcessAgent)?
   private var network: KrunNetworkResources?
   private var lifecycleStartedAt: ContinuousClock.Instant?
 
@@ -259,10 +259,7 @@ public actor KrunRuntimeService {
       let spec = try KrunSpecBuilder.make(
         container: containerConfig,
         process: configuration,
-        rootPath: controller.rootPath,
-        volumeAttachments: controller.volumeAttachments,
-        virtioFSShares: controller.virtioFSShares,
-        socketMounts: controller.socketMounts,
+        paths: controller.paths,
         wrapWithInit: isInit && containerConfig.useInit
       )
       KrunLifecycleTrace.mark(
@@ -318,28 +315,12 @@ public actor KrunRuntimeService {
     id: String, containerID: String, agent: any KrunProcessAgent, io: KrunProcessIO
   ) {
     let isInit = id == containerID
-    let guestWait = Task {
+    let rpc = Task {
       try await agent.waitProcess(id: id, containerID: containerID, timeoutInSeconds: nil)
     }
-    if isInit { initWait = guestWait }
+    if isInit { initWait = rpc }
     let wait = Task {
-      var result = await withTaskCancellationHandler {
-        await guestWait.result
-      } onCancel: {
-        guestWait.cancel()
-      }
-      if isInit {
-        // The grace period ends at guest exit, before output drains.
-        initWait = nil
-        stopTimer?.cancel()
-        // Only a failed wait needs the controller's answer. A successful monitor
-        // must be free to close before the last signal RPC returns.
-        if case .failure = result, let stopRequest,
-          case .confirmed(let status, _) = await stopRequest.value
-        {
-          result = .success(status)
-        }
-      }
+      let result = await observeExit(id: id, isInit: isInit, initial: rpc)
       if case .success = result { await io.waitForOutput() }
       if !isInit && !Task.isCancelled {
         try? await agent.deleteProcess(id: id, containerID: containerID)
@@ -351,6 +332,62 @@ public actor KrunRuntimeService {
     }
     processes[id] = .running(agent, wait)
     if isInit && state == .booted { state = .running }
+  }
+
+  // Keep a single waiter and one set of streams across a rejected stop. Only
+  // the outstanding RPC changes when observation moves to the VM connection.
+  private func observeExit(
+    id: String, isInit: Bool, initial: Task<ExitStatus, Error>
+  ) async -> Result<ExitStatus, Error> {
+    defer {
+      if isInit {
+        initWait = nil
+        recoveryAgent = nil
+      }
+    }
+    var pending = initial
+    while true {
+      let rpc = pending
+      let result = await withTaskCancellationHandler {
+        await rpc.result
+      } onCancel: {
+        rpc.cancel()
+      }
+      guard isInit else { return result }
+      if case .success = result {
+        // Retire a pending signal or wait before draining output.
+        stopRequest?.cancel()
+        return result
+      }
+      if let stopRequest {
+        switch await stopRequest.value {
+        case .confirmed(let status, _):
+          return .success(status)
+        case .rejected:
+          break
+        case .observed, .unreachable:
+          return result
+        }
+      }
+      // The rejection can precede or follow loss of the original monitor.
+      // Use each probe once. A transport failure needs a fresh stop decision.
+      guard let recoveryAgent, !Task.isCancelled else { return result }
+      self.recoveryAgent = nil
+      pending = Task {
+        while true {
+          do {
+            return try await recoveryAgent.waitProcess(id: id, containerID: id, timeoutInSeconds: nil)
+          } catch let error as ContainerizationError where error.code == .timeout {
+            // A timeout on the replacement channel still leaves exit unknown.
+            try await Task.sleep(for: .milliseconds(100))
+          }
+        }
+      }
+      initWait = pending
+      if case .running(_, let wait) = processes[id] {
+        processes[id] = .running(recoveryAgent, wait)
+      }
+    }
   }
 
   /// Reports the sandbox phase and exposes live attachments while running.
@@ -561,6 +598,11 @@ public actor KrunRuntimeService {
       _ = await start.result
     }
     guard case .running(let monitor, let wait) = processes[id] else { return }
+    // If the monitor is already draining, there is nothing left to signal.
+    guard initWait != nil else {
+      _ = try await wait.value
+      return
+    }
     // Share only the RPCs. The monitor owns output drain and must never
     // wait for the outer stop task, which joins the monitor below.
     let response = Task { await sendStop(request, id: id, agent: agent, monitor: monitor) }
@@ -573,7 +615,7 @@ public actor KrunRuntimeService {
         _ = await wait.result
         throw signalError
       }
-    case .signaled:
+    case .observed:
       break
     case .rejected(let error):
       if initWait == nil { _ = await wait.result }
@@ -588,7 +630,7 @@ public actor KrunRuntimeService {
 
   private enum StopOutcome {
     case confirmed(ExitStatus, signalError: (any Error)?)
-    case signaled
+    case observed
     case rejected(any Error)
     case unreachable(any Error)
   }
@@ -596,43 +638,28 @@ public actor KrunRuntimeService {
   private func sendStop(
     _ request: KrunStopRequest, id: String, agent: any KrunProcessAgent, monitor: any KrunProcessAgent
   ) async -> StopOutcome {
+    let useMonitor = retryStopOnMonitor
     do {
-      if retryStopOnMonitor {
-        try await retryStop(request, id: id, monitor: monitor)
-        return .signaled
-      }
-      return .confirmed(try await request.send(to: agent, id: id), signalError: nil)
+      let status = try await request.send(to: useMonitor ? monitor : agent, id: id, reuseWait: useMonitor)
+      return .confirmed(status, signalError: nil)
     } catch let stopError {
-      // A broken controller connection says nothing about the separate init
-      // connection. Probe the other channel first and retry on a live one.
-      for useMonitor in [!retryStopOnMonitor, retryStopOnMonitor] {
-        let probe = useMonitor ? monitor : agent
+      // Only a confirmed monitor exit cancels this task.
+      if Task.isCancelled { return .observed }
+      for probeMonitor in [!useMonitor, useMonitor] {
+        let probe = probeMonitor ? monitor : agent
         do {
           let status = try await probe.waitProcess(id: id, containerID: id, timeoutInSeconds: 1)
           return .confirmed(status, signalError: stopError)
-        } catch let error as ContainerizationError where error.code == .timeout {
-          retryStopOnMonitor = useMonitor
-          return .rejected(stopError)
         } catch {
-          continue
+          if Task.isCancelled { return .rejected(stopError) }
+          if let error = error as? ContainerizationError, error.code == .timeout {
+            retryStopOnMonitor = probeMonitor
+            recoveryAgent = probe
+            return .rejected(stopError)
+          }
         }
       }
       return .unreachable(stopError)
-    }
-  }
-
-  private func retryStop(_ request: KrunStopRequest, id: String, monitor: any KrunProcessAgent) async throws {
-    // The original wait can close this connection before signalProcess returns.
-    // Reuse that wait and enforce the grace period locally instead of issuing another RPC.
-    guard initWait != nil else { return }
-    try await monitor.signalProcess(id: id, containerID: id, signal: request.signal)
-    guard initWait != nil else { return }
-    let timer = Task { try await Task.sleep(for: .seconds(request.timeout)) }
-    stopTimer = timer
-    defer { stopTimer = nil }
-    _ = await timer.result
-    if initWait != nil {
-      try await monitor.signalProcess(id: id, containerID: id, signal: Signal.kill.rawValue)
     }
   }
 
@@ -933,22 +960,50 @@ extension Vminitd: KrunProcessAgent {}
 
 /// Validates stop options before the service changes lifecycle state.
 struct KrunStopRequest: Sendable {
-  fileprivate let signal: Int32
-  fileprivate let timeout: Int64
+  private let signal: Int32
+  private let timeout: Int64
 
   init(options: ContainerStopOptions, defaultSignal: String?) throws {
     signal = try Signal(options.signal ?? defaultSignal ?? "SIGTERM").rawValue
     timeout = Int64(options.timeoutInSeconds)
   }
 
-  func send(to agent: any KrunProcessAgent, id: String) async throws -> ExitStatus {
-    try await agent.signalProcess(id: id, containerID: id, signal: signal)
-    do {
-      return try await agent.waitProcess(id: id, containerID: id, timeoutInSeconds: timeout)
-    } catch let error as ContainerizationError where error.code == .timeout {
-      try await agent.signalProcess(id: id, containerID: id, signal: Signal.kill.rawValue)
-      return try await agent.waitProcess(id: id, containerID: id, timeoutInSeconds: nil)
+  // A stalled transport must not extend the user's grace period indefinitely.
+  private static let rpcTimeout: Int64 = 5
+
+  private func deliver(_ signal: Int32, to agent: any KrunProcessAgent, id: String) async throws {
+    try Task.checkCancellation()
+    try await withThrowingTaskGroup(of: Void.self) { group in
+      group.addTask { try await agent.signalProcess(id: id, containerID: id, signal: signal) }
+      group.addTask {
+        try await Task.sleep(for: .seconds(Self.rpcTimeout))
+        throw ContainerizationError(.timeout, message: "signal delivery timed out")
+      }
+      defer { group.cancelAll() }
+      _ = try await group.next()
     }
+  }
+
+  func send(to agent: any KrunProcessAgent, id: String, reuseWait: Bool) async throws -> ExitStatus {
+    try await deliver(signal, to: agent, id: id)
+    try Task.checkCancellation()
+    if reuseWait {
+      // A successful monitor wait cancels this task, including either sleep.
+      try await Task.sleep(for: .seconds(timeout))
+    } else {
+      do {
+        return try await agent.waitProcess(id: id, containerID: id, timeoutInSeconds: timeout)
+      } catch let error as ContainerizationError where error.code == .timeout {
+        // Only an expired grace period warrants escalation.
+      }
+    }
+    try await deliver(Signal.kill.rawValue, to: agent, id: id)
+    try Task.checkCancellation()
+    if reuseWait {
+      try await Task.sleep(for: .seconds(Self.rpcTimeout))
+      throw ContainerizationError(.timeout, message: "init exit after SIGKILL timed out")
+    }
+    return try await agent.waitProcess(id: id, containerID: id, timeoutInSeconds: Self.rpcTimeout)
   }
 }
 

@@ -186,8 +186,9 @@ private func outputDrainWatchdog(_ tasks: [Task<Void, Never>]) -> Task<Void, Nev
   let entry = KrunSocketLayout.IOEntry(port: 123, path: "/tmp/ckr-\(UUID().uuidString)")
   let pool = KrunPortPool(entries: [entry])
   for _ in 0..<32 {
+    let writer = try FileHandle(forWritingTo: URL(filePath: "/dev/null"))
     let io = try await KrunProcessIO.prepare(
-      hostHandles: [nil, FileHandle.nullDevice, nil], terminal: false, pool: pool
+      hostHandles: [nil, writer, nil], terminal: false, pool: pool
     )
     async let first: Void = io.close()
     async let second: Void = io.close()

@@ -16,46 +16,61 @@ struct KrunResolvedContainerPath: Sendable {
 }
 
 /// Translates workload paths to directories accessible from vminitd's namespace.
-struct KrunContainerPath {
-  private let rootPath: String
+struct KrunContainerPath: Sendable {
+  let rootPath: String
   private let readOnly: Bool
-  private let ordered: [ContainerizationOCI.Mount]
   private let stagedDirectories: Set<String>
-
-  init(controller: KrunVMController) throws {
-    try self.init(
-      config: controller.config, rootPath: controller.rootPath,
-      volumeAttachments: controller.volumeAttachments, virtioFSShares: controller.virtioFSShares,
-      socketMounts: controller.socketMounts
-    )
-  }
+  private(set) var execMounts: [ContainerizationOCI.Mount]
+  private(set) var initMounts: [ContainerizationOCI.Mount]
 
   init(
     config: ContainerConfiguration,
     rootPath: String,
     volumeAttachments: [KrunVolumeAttachment],
     virtioFSShares: [KrunVirtioFSShare] = [],
-    socketMounts: [ContainerizationOCI.Mount] = []
+    wrapWithInit: Bool? = nil
   ) throws {
     self.rootPath = rootPath
     readOnly = config.readOnly
-    ordered = try Self.mounts(
-      for: config, volumeAttachments: volumeAttachments, virtioFSShares: virtioFSShares,
-      socketMounts: socketMounts, wrapWithInit: config.useInit
-    )
     stagedDirectories = Set(volumeAttachments.map(\.stagingPath) + virtioFSShares.map(\.stagingPath))
+    execMounts = try Self.mounts(
+      for: config, volumeAttachments: volumeAttachments, virtioFSShares: virtioFSShares
+    )
+    initMounts = execMounts
+    if wrapWithInit ?? config.useInit {
+      Self.insert(.init(type: "bind", source: "/sbin/vminitd", destination: "/.cz-init", options: ["bind", "ro"]),
+                  into: &initMounts)
+    }
+  }
+
+  /// Generated binds become known after resolving published sockets against the base layout.
+  mutating func addSocketMounts(_ mounts: [ContainerizationOCI.Mount]) {
+    for mount in mounts {
+      Self.insert(mount, into: &execMounts)
+      Self.insert(mount, into: &initMounts)
+    }
+  }
+
+  private static func depth(_ mount: ContainerizationOCI.Mount) -> Int {
+    FilePath(mount.destination).components.count
+  }
+
+  private static func insert(_ mount: ContainerizationOCI.Mount, into mounts: inout [ContainerizationOCI.Mount]) {
+    let level = depth(mount)
+    let index = mounts.firstIndex { depth($0) > level } ?? mounts.endIndex
+    mounts.insert(mount, at: index)
   }
 
   /// An exact tmpfs mount is a directory even though the agent cannot stat it.
   func isTmpfsRoot(_ path: URL) -> Bool {
     let target = FilePath(path.path).lexicallyNormalized().string
-    return ordered.last(where: { $0.destination == target })?.type == "tmpfs"
+    return initMounts.last(where: { $0.destination == target })?.type == "tmpfs"
   }
 
   func resolve(_ path: URL) throws -> KrunResolvedContainerPath {
     let target = FilePath(path.path).lexicallyNormalized()
     // The last covering mount is the one visible to the workload.
-    guard let mount = ordered.last(where: { target.starts(with: FilePath($0.destination)) }) else {
+    guard let mount = initMounts.last(where: { target.starts(with: FilePath($0.destination)) }) else {
       return .init(root: rootPath, path: target.string, readOnly: readOnly)
     }
     // Generated init and socket binds cover the image but are not directory roots.
@@ -71,12 +86,10 @@ struct KrunContainerPath {
   }
 
   /// Builds OCI mounts in application order for both the spec and path resolution.
-  static func mounts(
+  private static func mounts(
     for container: ContainerConfiguration,
     volumeAttachments: [KrunVolumeAttachment],
-    virtioFSShares: [KrunVirtioFSShare],
-    socketMounts: [ContainerizationOCI.Mount] = [],
-    wrapWithInit: Bool = false
+    virtioFSShares: [KrunVirtioFSShare]
   ) throws -> [ContainerizationOCI.Mount] {
     let safe = ["nosuid", "noexec", "nodev"]
     var mounts: [ContainerizationOCI.Mount] = [
@@ -145,15 +158,7 @@ struct KrunContainerPath {
       }
     }
 
-    mounts.append(contentsOf: socketMounts)
-    if wrapWithInit {
-      mounts.append(
-        .init(type: "bind", source: "/sbin/vminitd", destination: "/.cz-init", options: ["bind", "ro"])
-      )
-    }
     // A parent applied later would hide an already mounted child.
-    return mounts.sorted {
-      FilePath($0.destination).components.count < FilePath($1.destination).components.count
-    }
+    return mounts.sorted { depth($0) < depth($1) }
   }
 }
