@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -15,10 +16,8 @@ import secrets
 import signal
 import socket
 import subprocess
-import tarfile
 import time
-from typing import Any, Iterator
-import urllib.request
+from typing import Any
 
 import native_vmnet_validation as native
 from native_vmnet_validation import native_trace_many, require
@@ -71,7 +70,7 @@ def has_connected_route(routes: str, network: ipaddress.IPv4Network, device: str
     expected = str(network)
     for line in routes.splitlines():
         fields = line.split()
-        if not fields or fields[0] != expected:
+        if not fields or fields[0] != expected or 'via' in fields:
             continue
         try:
             dev_index = fields.index('dev')
@@ -83,15 +82,29 @@ def has_connected_route(routes: str, network: ipaddress.IPv4Network, device: str
 
 
 def wait_for_exec(container_id: str, timeout: float = 20) -> None:
-    """Waits for guest command execution or raises at the readiness deadline."""
+    """Retries guest execution until the readiness deadline.
+
+    Args:
+        container_id: Name of the test guest.
+        timeout: Total readiness budget in seconds, including timed-out attempts.
+
+    Raises:
+        OSError: The container CLI could not be started.
+        RuntimeError: The guest did not become ready before the deadline.
+    """
     deadline = time.monotonic() + timeout
     last = ''
-    while time.monotonic() < deadline:
-        result = subprocess.run(['container', 'exec', container_id, 'true'], capture_output=True, text=True, timeout=3)
-        if result.returncode == 0:
-            return
-        last = result.stdout + result.stderr
-        time.sleep(0.2)
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            result = subprocess.run(['container', 'exec', container_id, 'true'],
+                                    capture_output=True, text=True, timeout=min(3, remaining), check=False)
+        except subprocess.TimeoutExpired as error:
+            last = str(error)
+        else:
+            if result.returncode == 0:
+                return
+            last = result.stdout + result.stderr
+        time.sleep(max(0, min(0.2, deadline - time.monotonic())))
     raise RuntimeError(f'{container_id} did not become exec-ready: {last[-500:]}')
 
 
@@ -105,23 +118,6 @@ def wait_pid_gone(pid: int, timeout: float = 10) -> bool:
         require(result.returncode == 0, f'could not verify helper PID {pid}: {result.stderr}')
         time.sleep(0.1)
     return False
-
-
-def http_get(address: str, port: int, expected: str, timeout: float = 10) -> None:
-    """Retries a direct HTTP request until the expected body arrives or time runs out."""
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    deadline = time.monotonic() + timeout
-    last: Exception | None = None
-    while time.monotonic() < deadline:
-        try:
-            with opener.open(f'http://{address}:{port}/', timeout=1) as response:
-                data = response.read(4096).decode()
-            require(data == expected, f'unexpected HTTP body from {address}:{port}: {data!r}')
-            return
-        except (OSError, RuntimeError) as error:
-            last = error
-            time.sleep(0.1)
-    raise RuntimeError(f'HTTP probe to {address}:{port} failed: {last}')
 
 
 def free_port(kind: int) -> int:
@@ -268,7 +264,9 @@ class Acceptance:
         self.prefix = prefix
         self.app_root = Path(system['paths']['appRoot'])
         self.created_containers: set[str] = set()
+        self.network_token = secrets.token_hex(6)
         self.created_networks: set[str] = set()
+        self.unconfirmed_networks: set[str] = set()
         self.observer = native.BackendObserver(run)
 
     def bundle(self, container_id: str) -> Path:
@@ -289,7 +287,9 @@ class Acceptance:
             Live container and helper evidence for later checks and teardown.
 
         Raises:
-            RuntimeError: Startup or verification fails. The container remains
+            OSError: The CLI could not start or evidence could not be read or saved.
+            ValueError: The helper configuration or CLI output contains invalid JSON.
+            RuntimeError: Startup, readiness or verification fails. The container remains
                 tracked for cleanup even if the CLI timed out.
         """
         container_id = f'{self.prefix}-{suffix}'
@@ -366,11 +366,37 @@ class Acceptance:
 
     def create_network(self, suffix: str, subnet: str, variant: str = 'allocationOnly') -> str:
         """Creates a uniquely named test network and tracks it for cleanup."""
-        name = f'knv-{self.prefix.rsplit("-", 1)[-1]}-{suffix}'
-        self.run.command(f'network-{suffix}-create',
-                         ['container', 'network', 'create', '--subnet', subnet, '--option', f'variant={variant}', name])
-        self.created_networks.add(name)
+        name = f'knv-{self.network_token}-{suffix}'
+
+        def track_creation(code: int) -> None:
+            # A killed CLI may have committed the allocation before losing its reply.
+            if code == 0:
+                self.created_networks.add(name)
+            elif code == 124 or code < 0:
+                self.unconfirmed_networks.add(name)
+
+        self.run.command(f'network-{suffix}-create', [
+            'container', 'network', 'create', '--subnet', subnet, '--option', f'variant={variant}',
+            '--label', f'krun-acceptance={self.network_token}', name,
+        ], on_exit=track_creation)
         return name
+
+    def _reconcile_network(self, name: str) -> None:
+        """Claims a network after an interrupted create only if its run label matches."""
+        result = subprocess.run(['container', 'network', 'inspect', name], stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=self.run.timeout, check=False)
+        if result.returncode == 0:
+            try:
+                item, = json.loads(result.stdout)
+                require(item['id'] == name, f'unexpected network identity for {name}')
+                if item['configuration']['labels'].get('krun-acceptance') == self.network_token:
+                    self.created_networks.add(name)
+            except (KeyError, ValueError, TypeError, AttributeError) as error:
+                raise RuntimeError(f'invalid network inspection for {name}') from error
+        else:
+            require(re.search(rf'network not found:\s+{re.escape(name)}(?:\s|$)', result.stderr) is not None,
+                    f'could not verify network {name}: {result.stderr}')
+        self.unconfirmed_networks.discard(name)
 
     def delete_network(self, name: str, suffix: str) -> None:
         """Removes a network from tracking only after successful deletion."""
@@ -391,6 +417,11 @@ class Acceptance:
             OSError: The cleanup results could not be written.
         """
         failures = []
+        for name in sorted(self.unconfirmed_networks):
+            try:
+                self._reconcile_network(name)
+            except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+                failures.append((f'check network {name}', str(error)))
         for kind, names, delete in (
             ('container', self.created_containers, self.force_delete),
             ('network', self.created_networks, self.delete_network),
@@ -403,7 +434,7 @@ class Acceptance:
         for label, detail in failures:
             self.run.record(label, False, detail)
         self.run.record('all acceptance resources removed',
-                        not self.created_containers and not self.created_networks)
+                        not (self.created_containers or self.created_networks or self.unconfirmed_networks))
 
 
 def stats(run: native.Run, label: str, container_id: str) -> Any:
@@ -424,7 +455,7 @@ def validate_bidirectional(run: native.Run, evidence: ContainerEvidence, suffix:
     gateway = str(ipaddress.IPv4Address(attachments[0]['ipv4Gateway']))
     before = stats(run, f'{suffix}-stats-before', evidence.container_id)
     start_http(run, f'{suffix}-http-server', evidence.container_id, token)
-    http_get(address, 8080, token)
+    native.http_get(address, 8080, token)
     (run.directory / f'{suffix}-host-to-guest.txt').write_text(f'{address}:8080 {token}\n')
     with native.host_server(gateway, token) as port:
         response = run.command(f'{suffix}-guest-to-host',
@@ -456,7 +487,7 @@ def concurrent_phase(acc: Acceptance) -> None:
     acc.stop_delete(a, 'concurrent-a')
     run.command('concurrent-b-after-a-stop', ['container', 'exec', b.container_id,
                                               'ping', '-c', '1', '-W', '2', attachments_b[0]['ipv4Gateway']])
-    http_get(str(ip_b), 8080, token_b)
+    native.http_get(str(ip_b), 8080, token_b)
     c = acc.start('concurrent-c', [acc.args.network])
     ip_c = ipaddress.IPv4Interface(container_attachments(c.inspect)[0]['ipv4Address']).ip
     require(ip_c != ip_b, 'third VM reused the address of the still-running second VM')
@@ -495,7 +526,7 @@ def multi_nic_phase(acc: Acceptance) -> None:
     token = secrets.token_hex(12)
     start_http(run, 'multinic-http-server', evidence.container_id, token)
     for index, address in enumerate(addresses):
-        http_get(str(address.ip), 8080, token)
+        native.http_get(str(address.ip), 8080, token)
         (run.directory / f'multinic-host-to-guest-{index}.txt').write_text(f'{address.ip}:8080 {token}\n')
     acc.stop_delete(evidence, 'multinic')
 
@@ -565,14 +596,6 @@ def local_network_privacy_denied(run: native.Run) -> bool:
     return 'backend - connect failed' in text and 'no route to host' in text and 'errno: 65' in text
 
 
-def record_blocked(run: native.Run, name: str, detail: str) -> None:
-    """Records a platform blocker that prevents a successful acceptance result."""
-    text = f'BLOCKED: {name}: {detail}'
-    print(text, flush=True)
-    run.results.append(text)
-    (run.directory / 'results.txt').write_text('\n'.join(run.results) + '\n')
-
-
 def require_partial_bind_failure(result: native.Result, first_port: int, occupied: int) -> None:
     """Requires a collision on the reserved port after the first listener bound."""
     require_rejection(result, rf'\baddress already in use on host port {occupied} '
@@ -625,8 +648,7 @@ def port_phase(acc: Acceptance) -> None:
     except Exception:
         capture_port_diagnostics(run, evidence)
         if local_network_privacy_denied(run):
-            record_blocked(
-                run,
+            run.record_blocked(
                 'published TCP and UDP ports reach native guest',
                 'macOS Local Network Privacy denied the SocketForwarder backend with errno 65',
             )
@@ -636,7 +658,12 @@ def port_phase(acc: Acceptance) -> None:
     require(bindable(socket.SOCK_STREAM, tcp_port), 'published TCP port was not released')
     require(bindable(socket.SOCK_DGRAM, udp_port), 'published UDP port was not released')
 
-    # Keep the colliding port reserved until rollback has been observed.
+    check_port_rollback(acc)
+
+
+def check_port_rollback(acc: Acceptance) -> None:
+    """Keeps the colliding port reserved until rollback has been observed."""
+    run = acc.run
     with reserve_tcp_port() as occupied:
         first_port = free_port(socket.SOCK_STREAM)
         fail_id = f'{acc.prefix}-port-partial'
@@ -760,24 +787,10 @@ def main() -> int:
             except Exception as error:
                 run.record('acceptance cleanup', False, str(error))
 
-    failed = any(line.startswith('FAIL:') for line in run.results)
-    blocked = any(line.startswith('BLOCKED:') for line in run.results)
-    summary = {
-        'success': not failed and not blocked,
-        'scope': (
-            'native vmnet: concurrency, multi-NIC, publications, abnormal cleanup, '
-            'legacy-removal/regression gate'
-        ),
-        'results': run.results,
-        'blocked': blocked,
-        'regression_skipped': args.skip_regression,
-    }
-    (directory / 'SUMMARY.json').write_text(json.dumps(summary, indent=2) + '\n')
-    archive = directory.with_suffix('.tar.gz')
-    with tarfile.open(archive, 'w:gz') as output:
-        output.add(directory, arcname=directory.name)
-    print(f'archive: {archive}', flush=True)
-    return int(failed or blocked)
+    return run.finish(
+        'native vmnet: concurrency, multi-NIC, publications, abnormal cleanup, legacy-removal/regression gate',
+        blocked=run.blocked, regression_skipped=args.skip_regression,
+    )
 
 
 if __name__ == '__main__':

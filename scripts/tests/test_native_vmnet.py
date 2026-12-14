@@ -2,9 +2,7 @@ from __future__ import annotations
 
 import copy
 import json
-import os
 from pathlib import Path
-import signal
 import sys
 import tempfile
 import time
@@ -208,6 +206,29 @@ class BoundedCommandTests(unittest.TestCase):
             self.assertEqual(result.code, 124)
             self.assertTrue(result.timed_out)
             self.assertLess(time.monotonic() - start, 4)
+
+    def test_http_probe_retries_until_body_matches(self):
+        with (patch.object(validation.urllib.request, 'build_opener') as build,
+              patch.object(time, 'sleep')):
+            opener = build.return_value
+            opener.open.return_value.__enter__.return_value.read.side_effect = [b'stale', b'current']
+            self.assertEqual(validation.http_get('127.0.0.1', 8080, 'current'), 'current')
+            self.assertEqual(opener.open.call_count, 2)
+            self.assertEqual(build.call_args.args[0].proxies, {})
+
+    def test_final_verdict_survives_later_successful_cleanup(self):
+        for passed in (False, True):
+            with (self.subTest(passed=passed), tempfile.TemporaryDirectory() as directory, patch('builtins.print')):
+                evidence = Path(directory) / 'evidence'
+                evidence.mkdir()
+                run = validation.Run(evidence, 1)
+                run.record('probe', passed)
+                run.record('cleanup', True)
+                self.assertEqual(run.finish('single NIC', container_id='guest'), int(not passed))
+                summary = json.loads((evidence / 'SUMMARY.json').read_text())
+                self.assertEqual(summary['success'], passed)
+                self.assertEqual(summary['container_id'], 'guest')
+                self.assertEqual(summary['results'], (evidence / 'results.txt').read_text().splitlines())
 
     def test_local_host_server_serves_only_token(self) -> None:
         import urllib.error

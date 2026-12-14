@@ -164,7 +164,19 @@ def cleanup_child(
     term_timeout: float = 1.0,
     kill_timeout: float = 2.0,
 ) -> tuple[int | None, bool]:
-    """Reaps the child and reports whether termination required a signal."""
+    """Drains PTY output while waiting for the child to exit.
+
+    Args:
+        pid: Child process to reap.
+        output: PTY reader for the child.
+        exit_timeout: Seconds allowed for normal exit.
+        term_timeout: Seconds to wait after SIGTERM.
+        kill_timeout: Seconds to wait after SIGKILL.
+
+    Returns:
+        A pair containing the raw wait status, or None if the child was not
+        reaped, and whether cleanup attempted to send a termination signal.
+    """
     status = wait_for_exit(pid, output, exit_timeout)
     forced = False
     for sig, timeout in ((signal.SIGTERM, term_timeout), (signal.SIGKILL, kill_timeout)):
@@ -231,9 +243,8 @@ def observe_compatibility(
     setup_interval: float,
     resize_timeout: float,
 ) -> None:
-    # Resends are permitted only here, to establish the CLI-to-guest path.
-    # Readiness text or a fixed sleep is not evidence of listener readiness.
     """Retries setup only, then requires one confirmation per measured resize."""
+    # Readiness text alone cannot confirm that the CLI listens for SIGWINCH.
     deadline = time.monotonic() + setup_timeout
     request_resize(pid, fd, SETUP_SIZE, "setup")
     attempts = 1

@@ -104,7 +104,8 @@ cause a failure. Check the archived command and output.
 network, two NICs, explicit selection, reserved-network rejection, TCP and UDP
 publication, partial startup rollback and recovery after killing a test VMM.
 For the custom networks in this test, the saved request and live attachments
-must match the requested IDs in order, including after recovery. The helper
+must match the requested IDs in order, including after recovery. The second NIC
+must have a direct subnet route on `eth1` without a gateway next hop. The helper
 must run as an Interactive job and unload on normal and abnormal exit.
 The default test networks span `10.250.40.0/24` through `10.250.42.0/24`.
 Override `--subnet-a`, `--subnet-b` and `--subnet-bad` if those ranges are in use.
@@ -120,6 +121,16 @@ unwritable. Stop and delete commands keep their usual deadlines. If a
 command log cannot be opened, the collector discards that command's output
 and reports the missing evidence as a failure. It still attempts the
 remaining deletions.
+
+Full acceptance marks temporary networks with a unique run label and records
+successful creates before saving command metadata or verdicts. After an
+interrupted create, cleanup inspects the network and deletes it only if the
+label matches. A name collision leaves the existing network untouched.
+Unverified ownership fails cleanup.
+
+The guest readiness check retries failed or timed-out exec probes for up to
+20 seconds total. Each attempt gets at most three seconds. Both collectors
+retry direct HTTP probes until the expected token arrives or the deadline passes.
 
 Timeouts and unconfirmed cleanup fail the run. Full acceptance includes the
 [runtime collectors](validation.md#runtime-collectors). Use `--skip-regression`

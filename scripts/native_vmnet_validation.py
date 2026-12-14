@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -18,11 +19,10 @@ import secrets
 import shutil
 import signal
 import subprocess
-import sys
 import tarfile
 import threading
 import time
-from typing import Any, Iterator
+from typing import Any
 import urllib.request
 
 from macho_trust import check_privileged_path, parse_load_commands, trusted_system_library
@@ -202,6 +202,36 @@ def guest_keepalive_command() -> list[str]:
     return ['sh', '-c', 'while :; do sleep 3600; done']
 
 
+def http_get(address: str, port: int, expected: str, timeout: float = 10) -> str:
+    """Returns the expected token from a direct, proxy-free HTTP request.
+
+    Args:
+        address: Guest IPv4 address.
+        port: Guest listener port.
+        expected: Exact response body for this test.
+        timeout: Retry budget in seconds, including mismatched replies.
+
+    Returns:
+        The matching body to save as evidence.
+
+    Raises:
+        RuntimeError: No matching response arrived before the deadline.
+    """
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    deadline = time.monotonic() + timeout
+    last: Exception | None = None
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            with opener.open(f'http://{address}:{port}/', timeout=min(1, remaining)) as response:
+                data = response.read(4096).decode(errors='replace')
+            require(data == expected, f'unexpected HTTP body from {address}:{port}: {data!r}')
+            return data
+        except (OSError, RuntimeError) as error:
+            last = error
+            time.sleep(max(0, min(0.1, deadline - time.monotonic())))
+    raise RuntimeError(f'HTTP probe to {address}:{port} failed: {last}')
+
+
 def guest_http_command(token: str) -> list[str]:
     """Builds an in-guest HTTP server command serving the supplied token."""
     return [
@@ -226,7 +256,8 @@ class Result:
     timed_out: bool = False
 
 
-def run_command(argv: list[str], path: Path, timeout: float, *, cleanup: bool = False) -> Result:
+def run_command(argv: list[str], path: Path, timeout: float, *, cleanup: bool = False,
+                on_exit: Callable[[int], None] | None = None) -> Result:
     """Runs a command with a deadline and saves its combined output.
 
     Args:
@@ -235,6 +266,7 @@ def run_command(argv: list[str], path: Path, timeout: float, *, cleanup: bool = 
         timeout: Seconds before terminating the process group.
         cleanup: Run even if the output file cannot be opened, then raise the
             evidence error so an unverified deletion cannot count as a pass.
+        on_exit: Receives the exit code before closing or reading the capture file.
 
     Returns:
         A Result with the exit code and captured text. Timeout or interruption
@@ -277,6 +309,8 @@ def run_command(argv: list[str], path: Path, timeout: float, *, cleanup: bool = 
             except subprocess.TimeoutExpired:
                 pass
             code = 124
+        if on_exit is not None:
+            on_exit(code)
     if evidence_error is not None:
         raise evidence_error
     text = path.read_text(errors='replace')
@@ -293,16 +327,47 @@ class Run:
         self.directory = directory
         self.timeout = timeout
         self.results: list[str] = []
+        self.failed = False
+        self.blocked = False
 
     def record(self, name: str, ok: bool, detail: str = '') -> None:
-        """Appends a verdict and persists all results collected so far."""
-        text = f'{"PASS" if ok else "FAIL"}: {name}' + (f': {detail}' if detail else '')
+        """Records whether a completed check passed."""
+        self.failed |= not ok
+        self._write_result('PASS' if ok else 'FAIL', name, detail)
+
+    def record_blocked(self, name: str, detail: str) -> None:
+        """Records a platform blocker and keeps the remaining checks runnable."""
+        self.blocked = True
+        self._write_result('BLOCKED', name, detail)
+
+    def _write_result(self, verdict: str, name: str, detail: str) -> None:
+        text = f'{verdict}: {name}' + (f': {detail}' if detail else '')
         print(text, flush=True)
         self.results.append(text)
         (self.directory / 'results.txt').write_text('\n'.join(self.results) + '\n')
 
+    def finish(self, scope: str, **metadata: object) -> int:
+        """Archives the evidence and returns a nonzero status on failure or blockage.
+
+        Args:
+            scope: Description of the checks performed.
+            **metadata: Collector-specific fields for SUMMARY.json.
+
+        Returns:
+            The exit status for the collector.
+        """
+        success = not (self.failed or self.blocked)
+        summary = dict(metadata, scope=scope, success=success, results=self.results)
+        (self.directory / 'SUMMARY.json').write_text(json.dumps(summary, indent=2) + '\n')
+        archive = self.directory.with_suffix('.tar.gz')
+        with tarfile.open(archive, 'w:gz') as output:
+            output.add(self.directory, arcname=self.directory.name)
+        print(f'archive: {archive}', flush=True)
+        return int(not success)
+
     def command(self, name: str, argv: list[str], *, timeout: float | None = None,
-                required: bool = True, cleanup: bool = False) -> str:
+                required: bool = True, cleanup: bool = False,
+                on_exit: Callable[[int], None] | None = None) -> str:
         """Captures output and optionally requires a successful exit.
 
         Args:
@@ -311,6 +376,7 @@ class Run:
             timeout: Deadline in seconds, defaulting to the run's timeout.
             required: Whether a nonzero exit fails the check.
             cleanup: Attempt cleanup even when its output file cannot be opened.
+            on_exit: Updates resource ownership before evidence is persisted.
 
         Returns:
             Combined standard output and error.
@@ -320,7 +386,8 @@ class Run:
             RuntimeError: A required command failed or timed out.
         """
         print(f'RUN: {name}', flush=True)
-        result = run_command(argv, self.directory / f'{name}.txt', timeout or self.timeout, cleanup=cleanup)
+        result = run_command(argv, self.directory / f'{name}.txt', timeout or self.timeout,
+                             cleanup=cleanup, on_exit=on_exit)
         if required:
             self.record(name, result.code == 0, '' if result.code == 0 else f'exit={result.code}; see {name}.txt')
             require(result.code == 0, f'{name} failed')
@@ -547,21 +614,8 @@ def execute(args: argparse.Namespace, run: Run, container_id: str) -> None:
         run.command('guest-outbound-http', exec_prefix + ['wget', '-T', '10', '-qO-', args.outbound_url])
         guest_ip = str(ipaddress.IPv4Interface(cidr).ip)
         run.command('guest-http-server', exec_prefix + guest_http_command(token))
-        # Do not let a host HTTP proxy turn this into a false positive.
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        deadline = time.monotonic() + 10
-        last_error: Exception | None = None
-        data = b''
-        while time.monotonic() < deadline:
-            try:
-                with opener.open(f'http://{guest_ip}:8080/', timeout=1) as response:
-                    data = response.read(1024)
-                break
-            except OSError as error:
-                last_error = error
-                time.sleep(0.1)
-        (run.directory / 'host-to-guest.txt').write_bytes(data)
-        require(data == token.encode(), f'host did not receive the test guest HTTP token: {last_error}')
+        data = http_get(guest_ip, 8080, token)
+        (run.directory / 'host-to-guest.txt').write_text(data)
         run.record('host-to-guest TCP', True)
         # Bind only the allocated host gateway, and serve no host files.
         with host_server(gateway, token) as port:
@@ -625,15 +679,7 @@ def main() -> int:
         execute(args, run, container_id)
     except (Exception, KeyboardInterrupt) as error:
         run.record('native validation', False, f'{type(error).__name__}: {error}')
-    failed = any(line.startswith('FAIL:') for line in run.results)
-    (directory / 'SUMMARY.json').write_text(json.dumps({'success': not failed, 'container_id': container_id,
-                                                       'scope': 'one native NIC; no runtime installation performed',
-                                                       'results': run.results}, indent=2) + '\n')
-    archive = directory.with_suffix('.tar.gz')
-    with tarfile.open(archive, 'w:gz') as output:
-        output.add(directory, arcname=directory.name)
-    print(f'archive: {archive}', flush=True)
-    return int(failed)
+    return run.finish('one native NIC; no runtime installation performed', container_id=container_id)
 
 
 if __name__ == '__main__':
