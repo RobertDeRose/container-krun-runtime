@@ -68,20 +68,6 @@ mkdir -p "$RESULT_DIR"
 source "$(dirname "${BASH_SOURCE[0]}")/validation_common.sh"
 declare -a CONTAINERS=()
 
-expect_status() {
-  local expected="$1"
-  local name="$2"
-  local status
-  shift 2
-  run_capture "$name" "$@"
-  status=$?
-  if ((status == expected)); then
-    pass "$name exited $expected"
-  else
-    fail "$name exited $status, expected $expected"
-  fi
-}
-
 wait_for_text() {
   local file="$1"
   local text="$2"

@@ -117,6 +117,11 @@ record_probe() {
     rc=$?
   fi
 
+  if ((CAPTURE_FAILED)); then
+    fail "$scope $mode probe output capture failed"
+    return 1
+  fi
+
   if [[ "$scope" == "user" ]]; then
     if [[ "$rc" -eq 0 ]]; then
       pass "normal-user $mode vmnet create/start works without com.apple.vm.networking"

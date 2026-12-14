@@ -108,32 +108,6 @@ warn() {
   WARNINGS=$((WARNINGS + 1))
 }
 
-run_shell_capture() {
-  local name="$1"
-  local status
-  shift
-  {
-    printf '$ %s\n' "$*"
-    /bin/bash -c "$*"
-    status=$?
-    printf '\nexit_status=%d\n' "$status"
-  } >"$RESULT_DIR/$name.txt" 2>&1
-  return "$status"
-}
-
-expect_status() {
-  local expected="$1"
-  local name="$2"
-  shift 2
-  run_capture "$name" "$@"
-  local status=$?
-  if ((status == expected)); then
-    pass "$name exited $expected"
-  else
-    fail "$name exited $status, expected $expected"
-  fi
-}
-
 register_container() {
   CONTAINERS+=("$1")
 }
@@ -354,8 +328,8 @@ else
   fail "attached exec stdout/stderr"
 fi
 
-run_shell_capture exec_stdin "printf '%s\\n' stdin-ok | container exec -i '$LIFE_ID' sh -c 'read line; echo stdin=\"\$line\"'"
-if grep -q 'stdin=stdin-ok' "$RESULT_DIR/exec_stdin.txt"; then
+if run_capture exec_stdin /bin/bash -c "printf '%s\\n' stdin-ok | container exec -i '$LIFE_ID' sh -c 'read line; echo stdin=\"\$line\"'" \
+  && grep -q 'stdin=stdin-ok' "$RESULT_DIR/exec_stdin.txt"; then
   pass "interactive stdin"
 else
   fail "interactive stdin"

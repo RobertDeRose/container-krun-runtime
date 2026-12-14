@@ -117,11 +117,7 @@ fi
 # Force a caller-side export-output failure after RuntimeClient.snapshotDisk has
 # completed. The nonexistent parent makes the final archive move fail; the
 # container must already have been thawed before that move is attempted.
-if run_capture output_failure container export --output "$RESULT_DIR/missing-parent/export.tar" "$ID"; then
-  fail "export output failure is reported"
-else
-  pass "export output failure is reported"
-fi
+expect_failure output_failure container export --output "$RESULT_DIR/missing-parent/export.tar" "$ID"
 check "container remains usable after failed export output" \
   run_capture after_failure_health container exec "$ID" sh -c 'echo snapshot-health-ok; test -f /snapshot-before.txt'
 

@@ -136,50 +136,24 @@ except KeyboardInterrupt:
 PY
 }
 
-run_capture_with_timeout() {
-  local name="$1"
-  local timeout_seconds="$2"
-  local status
-  shift 2
-  {
-    printf '$'
-    printf ' %q' "$@"
-    printf '\n'
-    run_bounded "$timeout_seconds" "$@"
-    status=$?
-    printf '\nexit_status=%d\n' "$status"
-  } >"$RESULT_DIR/$name.txt" 2>&1
-  return "$status"
-}
-
-run_capture() {
+run_copy_capture() {
   local name="$1"
   shift
-  run_capture_with_timeout "$name" "$COMMAND_TIMEOUT_SECONDS" "$@"
+  run_capture "$name" run_bounded "$COMMAND_TIMEOUT_SECONDS" "$@"
 }
 
 expect_success() {
   local name="$1"
-  local status
   shift
-  if run_capture "$name" "$@"; then
-    pass "$name"
-  else
-    status=$?
-    fail "$name"
-    if ((status == 124)); then
-      abort_timeout "$name"
-    fi
-  fi
+  expect_success_with_timeout "$name" "$COMMAND_TIMEOUT_SECONDS" "$@"
 }
-
 
 expect_success_with_timeout() {
   local name="$1"
   local timeout_seconds="$2"
   local status
   shift 2
-  if run_capture_with_timeout "$name" "$timeout_seconds" "$@"; then
+  if run_capture "$name" run_bounded "$timeout_seconds" "$@"; then
     pass "$name"
   else
     status=$?
@@ -187,22 +161,6 @@ expect_success_with_timeout() {
     if ((status == 124)); then
       abort_timeout "$name"
     fi
-  fi
-}
-
-expect_failure() {
-  local name="$1"
-  local status
-  shift
-  if run_capture "$name" "$@"; then
-    fail "$name unexpectedly succeeded"
-  else
-    status=$?
-    if ((status == 124)); then
-      fail "$name timed out"
-      abort_timeout "$name"
-    fi
-    pass "$name rejected"
   fi
 }
 
@@ -211,13 +169,15 @@ expect_failure_matching() {
   local pattern="$2"
   local status
   shift 2
-  if run_capture "$name" "$@"; then
+  if run_copy_capture "$name" "$@"; then
     fail "$name unexpectedly succeeded"
     return
   else
     status=$?
   fi
-  if ((status == 124)); then
+  if ((CAPTURE_FAILED)); then
+    fail "$name output capture failed"
+  elif ((status == 124)); then
     fail "$name timed out"
     abort_timeout "$name"
   elif grep -Fq -- "$pattern" "$RESULT_DIR/$name.txt"; then
@@ -444,13 +404,13 @@ for ((i = 1; i <= ITERATIONS; i++)); do
   host_path="$OUTPUTS/blob-$i.bin"
   in_status=0
   out_status=0
-  run_capture "roundtrip-$i-in" container copy "$FIXTURES/blob.bin" "$CONTAINER_ID:$guest_path" || in_status=$?
+  run_copy_capture "roundtrip-$i-in" container copy "$FIXTURES/blob.bin" "$CONTAINER_ID:$guest_path" || in_status=$?
   if ((in_status == 124)); then
     fail "copy round trip $i input timed out"
     abort_timeout "roundtrip-$i-in"
   fi
   if ((in_status == 0)); then
-    run_capture "roundtrip-$i-out" container copy "$CONTAINER_ID:$guest_path" "$host_path" || out_status=$?
+    run_copy_capture "roundtrip-$i-out" container copy "$CONTAINER_ID:$guest_path" "$host_path" || out_status=$?
     if ((out_status == 124)); then
       fail "copy round trip $i output timed out"
       abort_timeout "roundtrip-$i-out"

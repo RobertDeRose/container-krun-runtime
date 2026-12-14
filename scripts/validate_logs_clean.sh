@@ -129,11 +129,7 @@ require_run clean_seed "rootfs and volume seeded with reclaimable blocks" \
 require_run clean_running "container clean trims writable rootfs and volume" container clean "$CLEAN_ID"
 require_run clean_health "container remains usable after clean" container exec "$CLEAN_ID" sh -c 'printf clean-health-ok'
 require_run clean_stop "clean test container stopped" container stop "$CLEAN_ID"
-if run_capture clean_stopped container clean "$CLEAN_ID"; then
-  fail "container clean rejects stopped containers"
-else
-  pass "container clean rejects stopped containers"
-fi
+expect_failure clean_stopped container clean "$CLEAN_ID"
 require_run clean_delete "clean test container deleted" container delete "$CLEAN_ID"
 require_run volume_delete "clean test volume deleted" container volume delete "$VOLUME"
 

@@ -523,6 +523,8 @@ else
       --publish "127.0.0.1:${OCCUPIED_PORT}:8083/tcp" \
       "$IMAGE" true; then
     fail "post-boot socket-forwarder collision unexpectedly succeeded"
+  elif ((CAPTURE_FAILED)); then
+    fail "rollback probe output capture failed"
   elif grep -Eq 'Unknown option|Usage: container run' "$RESULT_DIR/rollback_after_helper.txt"; then
     fail "rollback probe failed in CLI parsing instead of runtime bootstrap"
   else

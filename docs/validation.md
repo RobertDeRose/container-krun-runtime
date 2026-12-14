@@ -45,6 +45,10 @@ checks as well as exit status. An isolated diagnostic with a manually swapped
 binary can invalidate installed hashes. Reinstall the complete staged package
 before using the native collectors.
 
+The shell collectors distinguish a command rejection from a failure to capture
+its output. An unwritable capture file fails the check even when the command
+was expected to fail. Required steps run their finish hook before exiting.
+
 ## Runtime collectors
 
 Full acceptance invokes the following scripts. Run any one directly to isolate

@@ -20,17 +20,30 @@ fail() {
 
 run_capture() {
   local name="$1"
-  local status
+  local status=0
   shift
+  # Keep capture errors distinct from every possible child exit status.
+  CAPTURE_FAILED=1
   {
-    printf '$'
-    printf ' %q' "$@"
-    printf '\n'
-    "$@"
-    status=$?
+    printf '$' && printf ' %q' "$@" && printf '\n' || return 1
+    "$@" || status=$?
     printf '\nexit_status=%d\n' "$status"
-  } >"$RESULT_DIR/$name.txt" 2>&1
+  } >"$RESULT_DIR/$name.txt" 2>&1 || return 1
+  CAPTURE_FAILED=0
   return "$status"
+}
+
+expect_status() {
+  local expected="$1" name="$2" status=0
+  shift 2
+  run_capture "$name" "$@" || status=$?
+  if ((CAPTURE_FAILED)); then
+    fail "$name output capture failed"
+  elif ((status == expected)); then
+    pass "$name exited $expected"
+  else
+    fail "$name exited $status, expected $expected"
+  fi
 }
 
 expect_success() {
@@ -48,6 +61,8 @@ expect_failure() {
   shift
   if run_capture "$name" "$@"; then
     fail "$name unexpectedly succeeded"
+  elif ((CAPTURE_FAILED)); then
+    fail "$name output capture failed"
   else
     pass "$name rejected"
   fi
